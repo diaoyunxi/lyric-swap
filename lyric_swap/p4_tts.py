@@ -1,0 +1,156 @@
+"""P4：逐句合成新词干声。
+
+本阶段绝不传任何音高/旋律参数。TTS 只负责吐字，音高统一由 P6 的
+外部 f0 曲线注入；在这里设置 pitch 会让 TTS 的语气曲线覆盖原旋律。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+
+from .adapters.builtin import BuiltinF0Adapter
+from .adapters.command import CommandAdapter
+from .adapters.registry import build_adapter
+from .p2_slots import _align_chunk
+from .runtime import Context
+from .utils.audio import fade, load_audio, pad_or_trim, peak, resample, save_audio
+from .utils.log import LyricSwapError, stage_timer
+from .utils.schema import group_by_line, read_json, write_json
+
+STAGE = "p4"
+
+
+def _read_chars(result: dict, char_json: Path) -> list[dict] | None:
+    if isinstance(result.get("chars"), list):
+        return result["chars"]
+    if char_json.exists():
+        try:
+            data = json.loads(char_json.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, dict):
+            data = data.get("chars") or data.get("words")
+        if isinstance(data, list):
+            return data
+    return None
+
+
+def voice_looks_like_speech(path: str | Path, sr: int) -> tuple[bool, str]:
+    """启发式判断参考音频更像说话而非歌唱。只提示，不阻断。"""
+    try:
+        x = load_audio(path, sr=sr, mono=True)
+    except Exception:
+        return False, ""
+    if len(x) < sr * 1.0:
+        return False, ""
+    f0, conf = BuiltinF0Adapter._autocorr_f0(x, sr, 0.01)
+    voiced = f0[conf > 0.35]
+    if voiced.size < 20:
+        return False, ""
+    med = float(np.median(voiced))
+    # 最长稳定持续音（±2 半音）
+    best = 0
+    run = 0
+    for f, c in zip(f0, conf):
+        if c > 0.35 and f > 0 and abs(12 * np.log2(f / med)) <= 2:
+            run += 1
+            best = max(best, run)
+        else:
+            run = 0
+    if med < 220 and best * 0.01 < 0.6:
+        return True, f"参考音频中位 f0≈{med:.0f}Hz、最长稳定音≈{best*0.01:.2f}s，更像说话样本"
+    return False, ""
+
+
+def run(ctx: Context) -> dict:
+    work = ctx.work
+    sr = int(ctx.cfg.get("sr", 44100))
+    manifest_p = work / "tts_manifest.json"
+    dry_p = work / "tts_dry.wav"
+    if ctx.skip and manifest_p.exists() and dry_p.exists():
+        ctx.logger.info("P4 产物已存在，跳过（--skip）")
+        return {"skipped": True}
+
+    with stage_timer(ctx.logger, "p4_tts") as info:
+        slots_new = read_json(work / "slots_new.json")
+        changed = [int(x) for x in read_json(work / "changed_lines.json")]
+        grouped = group_by_line(slots_new)
+        ref = ctx.cfg.get("input.reference_voice")
+        speech_like, why = voice_looks_like_speech(ref, sr)
+        if speech_like:
+            ctx.logger.warning("%s；说话音色不等于歌唱音色，成品可能偏念白", why)
+
+        tts = build_adapter(ctx.cfg, "tts", work)
+        align = None
+        tts_dir = work / "tts"
+        tts_dir.mkdir(parents=True, exist_ok=True)
+        vocals = load_audio(work / "vocals.wav", sr=sr, mono=True)
+        tts_dry = np.zeros(len(vocals), dtype=np.float32)
+        manifest: dict = {"lines": {}, "reference_voice": str(ref)}
+        tol = float(ctx.param("p4.duration_tolerance", 0.2))
+        max_attempts = max(1, int(ctx.param("p4.max_attempts", 2)))
+
+        for lid in changed:
+            line_slots = grouped[lid]
+            text = "".join(s["char"] for s in line_slots)
+            target_s = sum(float(s["end"]) - float(s["start"]) for s in line_slots)
+            out_wav = tts_dir / f"line_{lid}.wav"
+            char_json = tts_dir / f"line_{lid}_chars.json"
+            result: dict = {}
+            audio = None
+            for attempt in range(1, max_attempts + 1):
+                inputs = {
+                    "text": text, "out_wav": str(out_wav), "ref": ref,
+                    "model_dir": ctx.cfg.get("input.model_dir") or "",
+                    "line_id": lid, "out_dir": str(tts_dir),
+                    "duration_hint_s": round(target_s, 3), "attempt": attempt,
+                    "char_json": str(char_json),
+                }
+                params = {"expected_outputs": ["out_wav"]} if isinstance(tts, CommandAdapter) else {}
+                ctx.logger.info("TTS 第 %d 句（第 %d 次）：%s", lid, attempt, text)
+                result = tts.run(inputs, params)
+                if not out_wav.exists():
+                    raise LyricSwapError(f"TTS 未生成 {out_wav}", hint="检查 adapter 的 out_wav 参数")
+                audio = load_audio(out_wav, sr=sr, mono=True)
+                dur = len(audio) / sr
+                dev = abs(dur - target_s) / max(target_s, 1e-6)
+                if dev <= tol:
+                    break
+                ctx.logger.warning("第 %d 句时长偏差 %.1f%%（TTS %.3fs / 槽位 %.3fs）", lid, dev * 100, dur, target_s)
+                if attempt == max_attempts:
+                    raise LyricSwapError(
+                        f"第 {lid} 句合成时长偏差 {dev*100:.1f}% 超过 {tol*100:.0f}%，已重试 {max_attempts} 次",
+                        hint="换更稳的 TTS，或把 params.p4.duration_tolerance 放宽后重跑；不要靠拉伸掩盖语义错误",
+                    )
+
+            chars = _read_chars(result, char_json)
+            if chars is None:
+                if align is None:
+                    align = build_adapter(ctx.cfg, "align", work)
+                chars = _align_chunk(align, out_wav, [s["char"] for s in line_slots], sr, work, f"tts_{lid}")
+            if len(chars) != len(line_slots):
+                raise LyricSwapError(
+                    f"第 {lid} 句 TTS 字级时间戳数量 {len(chars)} 与槽位 {len(line_slots)} 不一致",
+                    hint="让 TTS adapter 返回 chars，或确保对齐 adapter 能处理该句",
+                )
+
+            line_start = float(line_slots[0]["start"])
+            s0 = int(round(line_start * sr))
+            seg = pad_or_trim(audio, len(tts_dry) - s0)
+            tts_dry[s0:s0 + len(seg)] += fade(seg, sr, 0.005, 0.005)[:len(seg)]
+
+            manifest["lines"][str(lid)] = {
+                "text": text,
+                "wav": str(out_wav),
+                "line_start": round(line_start, 4),
+                "chars": [{"char": c["char"], "start": round(float(c["start"]), 4),
+                           "end": round(float(c["end"]), 4)} for c in chars],
+            }
+            write_json(char_json, {"chars": chars})
+
+        save_audio(dry_p, tts_dry, sr)
+        write_json(manifest_p, manifest)
+        info.update({"lines": len(changed), "peak": round(peak(tts_dry), 4)})
+    return {"tts_dry": str(dry_p), "manifest": str(manifest_p), **info}

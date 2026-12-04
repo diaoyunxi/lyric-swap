@@ -1,0 +1,75 @@
+"""阶段编排、断点续跑与 state.json 清单。"""
+from __future__ import annotations
+
+import importlib
+import time
+from pathlib import Path
+
+from .config import Config
+from .runtime import Context
+from .utils.log import LyricSwapError, get_logger
+from .utils.schema import read_json, write_json
+
+STAGES = [("p1", "p1_separate"), ("p2", "p2_slots"), ("p3", "p3_lyrics"),
+          ("p4", "p4_tts"), ("p5", "p5_align"), ("p6", "p6_svc"), ("p7", "p7_mix")]
+
+NEXT_STEP = {
+    "p1": "分离失败：检查 backends.separate 的命令/模块、模型目录与显存；确认输出等长双轨",
+    "p2": "槽位表失败：先看 review.json；f0 八度乱跳可重提 vocals_dry 或人工修 slots.json",
+    "p3": "新词失败：保持每句字数相等；整句重写/跨语言请改用歌词编辑模型",
+    "p4": "TTS 失败：确认参考音频与逐句合成接口；时长偏差大时换更稳的 TTS",
+    "p5": "切字失败：查看伸缩比与 TTS 字级时间戳；必要时改词或让 P4 按目标时长重合成",
+    "p6": "SVC 失败：确认已关闭自动 f0 预测、key=0，且 adapter 真正实现了外部 f0 注入",
+    "p7": "混音失败：检查两条人声长度、伴奏响度与句边界参数",
+}
+
+
+def run_one(cfg: Config, name: str, skip: bool = False, force: bool = False) -> dict:
+    logger = get_logger(name)
+    ctx = Context(cfg=cfg, work=cfg.work_dir, logger=logger, skip=skip, force=force)
+    module = importlib.import_module(f".{dict(STAGES)[name]}", __package__)
+    return module.run(ctx)
+
+
+def _load_state(work: Path) -> dict:
+    p = work / "state.json"
+    if p.exists():
+        try:
+            data = read_json(p)
+            if isinstance(data, dict):
+                return data
+        except LyricSwapError:
+            pass
+    return {"stages": {}}
+
+
+def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
+        skip: bool = False, force: bool = False) -> dict:
+    work = cfg.work_dir
+    work.mkdir(parents=True, exist_ok=True)
+    state = _load_state(work)
+    names = [n for n, _ in STAGES] if all_stages else [stage] if stage else []
+    if not names:
+        raise LyricSwapError("没有指定阶段", hint="使用 lyric-swap --config <cfg> p1 ... 或 all")
+    results = {}
+    for name in names:
+        t0 = time.perf_counter()
+        try:
+            res = run_one(cfg, name, skip=skip, force=force)
+        except LyricSwapError as exc:
+            state["stages"][name] = {
+                "status": "failed", "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "error": str(exc), "elapsed_s": round(time.perf_counter() - t0, 3),
+            }
+            write_json(work / "state.json", state)
+            if exc.hint:
+                print(f"提示：{exc.hint}")
+            print(f"下一步：{NEXT_STEP.get(name, '检查该阶段输入与 config')}")
+            raise
+        state["stages"][name] = {
+            "status": "done", "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "elapsed_s": round(time.perf_counter() - t0, 3), "result": res,
+        }
+        write_json(work / "state.json", state)
+        results[name] = res
+    return results

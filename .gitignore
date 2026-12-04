@@ -1,0 +1,21 @@
+# 运行产物
+work/
+*.tmp
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 系统/编辑器
+.DS_Store
+.idea/
+.vscode/

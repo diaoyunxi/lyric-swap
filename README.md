@@ -1,0 +1,293 @@
+# lyric-swap
+
+保旋律、保伴奏、换歌词、换音色的本地歌声改词流水线。
+
+> 这是一个**编排框架 + 纯代码 DSP 实现**：配置校验、切片、f0 后处理、切字伸缩、
+> DTW 锁时、局部替换、响度归一化、混音与自检全部内置；分离、字级对齐、f0 提取、
+> TTS、SVC 五类模型能力通过 adapter 在运行时接入。项目不携带任何权重，也不会
+> 伪造推理结果——没有接好模型时会在对应阶段明确报错并给出下一步。
+
+## 流水线
+
+```
+原曲 ──P1 分离──> instrumental.wav + vocals.wav + vocals_dry.wav
+                     │
+                     ├─P2 对齐 + f0──> slots.json / review.json / slots_preview.wav
+                     │
+新歌词 ──P3 适配──> slots_new.json（只换 char/pinyin，时间与 f0 原样保留）
+                     │
+                     ├─P4 逐句 TTS──> tts_dry.wav + tts_manifest.json
+                     │
+                     ├─P5 切字/伸缩/DTW──> aligned_dry.wav（仍是念白）
+                     │
+                     ├─P6 SVC 注入原曲 f0──> vocals_new.wav（念白 → 歌唱）
+                     │
+原唱人声 ──P7 局部替换 + 混音──> final.wav / ab_compare.wav
+```
+
+核心不变量：
+
+1. 音高只在 P6 通过外部 f0 曲线注入，TTS 阶段绝不设置音高，也不做整体变调。
+2. 只重绘新歌词里出现的句子，未改句子直接复用原唱波形。
+3. 每句槽位数必须等于新词音节数（中文一字一槽），否则打印计数并以非 0 退出。
+4. 全曲 44.1 kHz；内部时间一律用绝对秒（float），不用帧号、LRC 或小节拍号。
+5. 槽位表用 JSON；分离模型直接给出双轨，不做「原曲减伴奏」。
+6. 伴奏只做响度归一化与最终混音，不改内容。
+
+## 安装
+
+```bash
+python -m pip install -e .
+# 或只装运行依赖
+python -m pip install -r requirements.txt
+```
+
+要求 Python >= 3.10。读取 mp3/flac 等格式依赖 `soundfile` 背后的 libsndfile/ffmpeg。
+
+## 快速开始
+
+```bash
+cp config.example.yaml my.yaml
+# 编辑 my.yaml：填 input.* 四个必填路径，以及五类 backend
+lyric-swap --config my.yaml validate
+lyric-swap --config my.yaml all
+```
+
+分阶段运行（每阶段可独立重跑，产物落盘可复用）：
+
+```bash
+lyric-swap --config my.yaml p1
+lyric-swap --config my.yaml p2 --skip      # 已有产物则复用
+lyric-swap --config my.yaml p3
+lyric-swap --config my.yaml p4
+lyric-swap --config my.yaml p5
+lyric-swap --config my.yaml p6
+lyric-swap --config my.yaml p7
+```
+
+配置覆盖优先级：`--config` 文件 < 环境变量 < CLI 参数。
+
+```bash
+LYRIC_SWAP__INPUT__SONG=/data/a.wav \
+LYRIC_SWAP__PARAMS__P7__VOCAL_GAIN=1.1 \
+lyric-swap --config my.yaml p7
+
+lyric-swap --config my.yaml --song /data/a.wav --new-lyrics /data/new.txt all
+lyric-swap --config my.yaml --set params.p6.mix_ratio=0.2 p6
+```
+
+## 输入格式
+
+原歌词与新歌词都支持：
+
+```
+1|第一句歌词
+2|第二句歌词
+```
+
+也支持每行一句（自动从 1 编号）。句 id 必须唯一且与原曲一致。新歌词只需列出要改的句子；
+未列出的句子保持原唱。多音字可在字后内联拼音：`2|重(zhong4)要`，也可用
+`params.p3.pinyin_overrides` 全局覆盖。
+
+## 产物说明（默认在 `work/`）
+
+| 文件 | 说明 |
+| --- | --- |
+| `instrumental.wav` / `vocals.wav` | P1 分离双轨，单声道 44.1k |
+| `vocals_dry.wav` | 去混响/去和声后的人声，专供 f0 提取 |
+| `slots.json` | 每字一条：时间、f0（10ms/帧）、vuv、能量、可疑标记 |
+| `review.json` | 需人工抽查的槽位：f0 八度可疑、边界落在静音、伸缩比超限、高音闭口音等 |
+| `slots_preview.wav` | 每字 f0 合成正弦叠加伴奏，用来听边界是否卡准 |
+| `slots_new.json` | 新词适配结果，时间/f0 与原槽位完全一致 |
+| `changed_lines.json` | 被改写的句 id 列表 |
+| `tts_dry.wav` / `tts_manifest.json` | 逐句 TTS 干声与字级时间戳 |
+| `aligned_dry.wav` / `aligned_manifest.json` | 切字、伸缩、DTW 锁时后的念白（不是唱） |
+| `vocals_new.wav` | P6 注入原曲 f0 后的新唱段（仅改词区间有内容） |
+| `final.wav` | 最终 44.1k 立体声成品 |
+| `ab_compare.wav` | 改词区间内原唱 ↔ 新唱交替，便于验收 |
+| `state.json` | 阶段状态、耗时、失败信息（断点续跑依据） |
+
+## 配置项
+
+完整示例见 `config.example.yaml`（只含键名、类型与注释，不含真实路径）。
+
+### 全局
+
+| 键 | 类型 | 默认 | 含义 |
+| --- | --- | --- | --- |
+| `input.song` | str(path) | 必填 | 原曲音频路径 |
+| `input.lyrics` | str(path) | 必填 | 原歌词文本 |
+| `input.new_lyrics` | str(path) | 必填 | 新歌词文本 |
+| `input.reference_voice` | str(path) | 必填 | 参考音色音频 |
+| `input.model_dir` | str(path) | null | 模型权重根目录，可选 |
+| `work_dir` | str | `work` | 产物目录，相对配置文件解析 |
+| `sr` | int | 44100 | 必须是 44100 |
+| `log_level` | str | INFO | 日志级别 |
+
+### 阶段参数（`params.*`）
+
+| 键 | 类型 | 默认 | 含义 |
+| --- | --- | --- | --- |
+| `p1.allow_vocals_as_dry` | bool | false | 无 dereverb 时是否允许湿声当干声（不建议） |
+| `f0.hop_s` | float | 0.01 | f0 帧移，固定 10ms |
+| `f0.confidence_threshold` | float | 0.03 | 置信度阈值，低于置 0 |
+| `f0.median_ms` | float | 30 | 中值滤波窗长 |
+| `f0.max_hole_s` | float | 0.05 | 可插值的最长空洞 |
+| `f0.octave_jump_ratio` | float | 1.6 | 倍频跳变判定比 |
+| `f0.vibrato_min_hz` / `max_hz` | float | 4 / 8 | 颤音频率范围 |
+| `f0.vibrato_max_depth_st` | float | 1.0 | 颤音最大深度（半音） |
+| `f0.energy_floor` | float | 0.002 | 能量下限 |
+| `p2.chunk_s` / `overlap_s` | float | 30 / 2 | 长曲切片与重叠 |
+| `p2.chunked_align` | bool | true | 是否分片对齐 |
+| `p2.silence_db` | float | -45 | 切点静音阈值 |
+| `p2.preview_gain` | float | 0.25 | 预览正弦增益 |
+| `p3.high_note_semitones` | float | 5 | 高音判定阈值 |
+| `p3.long_note_s` | float | 0.4 | 长音判定 |
+| `p3.pinyin_overrides` | dict | {} | 多音字拼音覆盖 |
+| `p4.duration_tolerance` | float | 0.2 | 单句时长偏差容忍度 |
+| `p4.max_attempts` | int | 2 | 单句最多合成次数 |
+| `p5.crossfade_ms` | float | 7 | 切字交叉淡化 |
+| `p5.cut_search_ms` | float | 20 | 切口搜索半径 |
+| `p5.stretch_min` / `max` | float | 0.8 / 1.25 | 伸缩比硬限制 |
+| `p5.dtw` | bool | true | 是否 DTW 锁时 |
+| `p5.stretch_method` | str | phase_vocoder | `phase_vocoder` 或 `wsola` |
+| `p6.mix_ratio` | float | 0.0 | 特征检索混合比，0~1 |
+| `p6.chunk_s` | float | 20 | SVC 分片长度 |
+| `p6.crossfade_ms` | float | 12 | 分片拼接淡化 |
+| `p7.vocal_gain` | float | 1.2 | 人声增益 |
+| `p7.lufs` / `true_peak` / `lra` | float | -16 / -1.5 / 11 | 伴奏响度目标 |
+| `p7.fade_ms` | float | 20 | 句边界淡化 |
+| `p7.boundary_shift_ms` | float | 0 | 句边界微调（±50ms） |
+| `p7.reverb_wet` | float | 0.12 | 内置混响湿度 |
+| `p7.ab_segment_s` | float | 2 | A/B 每段时长 |
+
+### 后端键
+
+每个 `backends.<kind>`（`separate` / `dereverb` / `reverb` / `align` / `f0` / `tts` / `svc`）支持：
+
+| 键 | 类型 | 含义 |
+| --- | --- | --- |
+| `backend` | str | `command` / `python`；`align`、`f0` 额外支持 `builtin` |
+| `command` | str | 命令模板，含具名占位符 |
+| `module` | str | `module:callable`，Python 入口 |
+| `params` | dict | 透传给上游的额外参数（如 `timeout_s`） |
+| `supports_external_f0` | bool | 仅 `svc` 需要为 true |
+| `f0_format` | str | `json` / `npy`，命令行后端 f0 曲线格式 |
+| `f0_callable` | str | 可选，`module:callable`，用于外部 f0 注入 |
+
+## 五类 adapter 接入
+
+### 通用契约
+
+```python
+def run(inputs: dict, params: dict) -> dict
+```
+
+`inputs` 同时包含源路径和目标路径，`params` 包含阶段参数与 `expected_outputs`。
+命令行后端执行完成后，程序会检查 `expected_outputs` 里的文件是否真的生成；没有生成即报错。
+
+**CommandAdapter** 用 `shlex.split` 解析模板，再用 `{name}` 占位替换成单个 argv 元素
+（不做 shell 二次解释）。执行失败会原样打印上游 stdout/stderr，并提示检查 backend 命令。
+
+**PythonAdapter** 支持两种签名：
+
+1. `def fn(inputs: dict, params: dict)` —— 推荐；
+2. 关键字参数签名，参数名必须能从 `inputs`/`params` 取到。
+
+导入失败、签名不匹配、返回值不是 dict 都会抛出带修复提示的异常。
+
+`backend=builtin` 仅用于 `align` 与 `f0`，是**无权重兜底**（能量对齐 / 自相关 f0），
+精度明显低于专用模型，适合自检和跑通链路，不建议用于成品。
+
+### 分离（separate）
+
+命令行可用占位：`{src}` `{out_dir}` `{instrumental}` `{vocals}` `{model_dir}`。
+必须生成等长的 instrumental 与 vocals 两轨，44.1k（程序会重采样并校验长度/削波）。
+可选 `dereverb` 后端用 `{src}` `{dst}` 生成 `vocals_dry.wav`。
+
+### 字级对齐（align）
+
+传入 `{audio}`、`{chars_file}`（UTF-8 文本，每行一个字）、`{text}`、`{alignment_json}`。
+Python 后端还可直接读取 `{chars}` 数组。
+命令行后端应把结果写到 `{alignment_json}`，格式：
+
+```json
+{"chars": [{"char": "你", "start": 0.0, "end": 0.23}]}
+```
+
+Python 后端可直接返回 `{"chars": [...]}`。时间相对传入音频，程序会加回全局 offset。
+
+长曲按 30s/2s 重叠切片，切点吸附静音；每片只带与该片相交的字。某片失败会回退到
+能量对齐并记录日志，不会静默丢字。
+
+### f0（f0）
+
+传入 `{audio}`（必须是 `vocals_dry.wav`）、`{hop_s}`、`{f0_npz}`。
+命令行后端写 npz（`f0_hz`、`confidence`）；Python 后端返回数组。
+置信度低于阈值置 0，随后执行倍频修正、中值滤波、短空洞插值、VUV、颤音合并、
+滑音保留与八度打标。
+
+### TTS（tts）
+
+传入 `{text}`、`{out_wav}`、`{ref}`、`{model_dir}`、`{line_id}`、`{duration_hint_s}`、
+`{char_json}`。**逐句调用**，不传任何音高/旋律参数。
+
+- 若返回 `{"chars": [...]}` 或写出 `{char_json}`，直接使用；否则用对齐 adapter 再对一次。
+- 参考音频疑似说话样本时只提示，不阻断。
+- 单句时长偏差超过 20% 会自动重合成一次，仍超则报错（可在 config 调整）。
+
+### SVC（svc）
+
+命令行可用：`{src}` `{dst}` `{ref}` `{model_dir}` `{f0}` `{mix_ratio}` `{chunk_index}`。
+Python 后端需实现模块级函数：
+
+```python
+def set_f0_curve(values, hop_s=0.01):
+    ...
+```
+
+程序会先调用它注入原曲 f0，再调用推理入口；同时传入
+`auto_f0=False`、`key_shift=0`、`feature_retrieval_mix=<mix_ratio>`。
+适配器必须真正关闭自动 f0 预测/自动变调，否则 TTS 的语气会覆盖原旋律。
+
+`supports_external_f0` 必须为 true，且命令模板里要出现 `{f0}`（或 Python 模块提供
+`set_f0_curve`）。否则 P6 会打印替代方案并以非 0 退出，不会伪装成功。
+
+`mix_ratio` 越大音色越像参考、咬字越糊，建议从 0~0.3 起步。
+
+## 失败回退（已写进代码）
+
+| 现象 | 程序行为 / 建议 |
+| --- | --- |
+| f0 八度乱跳 | `review.json` 标记 `f0_suspect`，提示重提 vocals_dry 或人工修 slots.json |
+| 成品仍有念白感 / 和声对不上 | 检查 P6 是否真的关闭 auto_f0、key 是否为 0 |
+| 咬字糊 | 降低 `p6.mix_ratio` 或换 SVC 后端 |
+| 金属声 | 缩小伸缩比，或让 P4 按目标时长重合成 |
+| 字数不等 / 跨语言 / 整首全改 | 不硬对齐，打印句 id 与两侧计数，建议改用歌词编辑模型后退出 |
+| adapter 上游报错 | 原样透传 stderr，并提示检查 config 里的 backend 命令/模块 |
+| 缺配置/类型错/文件不存在 | 启动时一次性列出所有问题，非 0 退出 |
+
+## 自检测试
+
+```bash
+python -m pytest -q
+```
+
+测试不依赖任何模型权重，覆盖：
+
+1. slots 时间合法且单调；
+2. 改词句槽位数等于新词音节数；
+3. aligned_dry 字边界误差 < 30ms；
+4. f0 倍频跳变/空洞/VUV/八度打标/颤音合并；
+5. 未改句区间与 `vocals.wav` 逐样本一致；
+6. final.wav 等长、无削波、44.1k；
+7. 配置缺项/类型错/路径不存在时报错可读；
+8. 另有一条 P1→P7 的端到端冒烟测试（假后端，仅验证接线）。
+
+## 已知限制
+
+- 说话音色 ≠ 歌唱音色：零样本 TTS 的参考音频即使很像，唱起来也会变；这是模型能力问题，不是参数能完全解决的。
+- 字数必须严格相等（中文一字一槽）。多字/少字、跨语言、整首全改不在支持范围，请改用歌词编辑模型。
+- P5 产物只是对齐后的念白，不是唱；歌唱性完全依赖 P6 的外部 f0 注入。
+- 内置 align/f0 只是兜底，成品质量取决于你接入的模型。
+- 颤音合并、八度修正都是规则型 DSP，极端演唱（强颤音、真假声快速切换）需要人工复核 `review.json`。

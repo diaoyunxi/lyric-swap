@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lyric-swap"
+version = "0.1.0"
+description = "保旋律、保伴奏、换歌词、换音色的本地歌声改词流水线"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "lyric-swap contributors"}]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "soundfile>=0.12",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+pinyin = ["pypinyin>=0.49"]
+
+[project.scripts]
+lyric-swap = "lyric_swap.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["lyric_swap*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = ["ignore::DeprecationWarning"]

@@ -1,0 +1,142 @@
+"""lyric-swap 命令行入口。"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+from . import __version__
+from .config import ConfigError, config_summary, load_config
+from .pipeline import STAGES, run
+from .utils.log import AdapterError, LyricSwapError, setup_logging
+
+STAGE_HELP = {
+    "p1": "分离人声/伴奏并生成 vocals_dry",
+    "p2": "构建字级槽位表 slots.json 与 review.json",
+    "p3": "新词适配，生成 slots_new.json",
+    "p4": "逐句合成 TTS 干声",
+    "p5": "切字、伸缩、DTW 锁时，生成 aligned_dry.wav",
+    "p6": "SVC 注入原曲 f0，生成 vocals_new.wav",
+    "p7": "局部替换、混音与 A/B 试听",
+    "all": "顺序运行 P1~P7",
+    "validate": "只校验 config 并打印摘要",
+}
+
+OVERRIDES = {
+    "song": "input.song",
+    "lyrics": "input.lyrics",
+    "new_lyrics": "input.new_lyrics",
+    "reference_voice": "input.reference_voice",
+    "model_dir": "input.model_dir",
+    "work_dir": "work_dir",
+}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="lyric-swap",
+        description="保旋律、保伴奏、换歌词、换音色：本地歌声改词流水线",
+    )
+    parser.add_argument("--config", default=os.environ.get("LYRIC_SWAP_CONFIG"),
+                        help="YAML 配置文件路径（也可用环境变量 LYRIC_SWAP_CONFIG）")
+    parser.add_argument("--version", action="version", version=f"lyric-swap {__version__}")
+    parser.add_argument("--all", action="store_true", dest="run_all", help="运行全部阶段")
+    parser.add_argument("--skip", action="store_true", help="复用已有产物")
+    parser.add_argument("--force", action="store_true", help="覆盖已有产物")
+    parser.add_argument("--log-level", default=None, help="DEBUG/INFO/WARNING/ERROR")
+    parser.add_argument("--song", default=None)
+    parser.add_argument("--lyrics", default=None)
+    parser.add_argument("--new-lyrics", dest="new_lyrics", default=None)
+    parser.add_argument("--reference-voice", dest="reference_voice", default=None)
+    parser.add_argument("--model-dir", dest="model_dir", default=None)
+    parser.add_argument("--work-dir", dest="work_dir", default=None)
+    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                        help="覆盖任意配置键，可重复")
+
+    sub = parser.add_subparsers(dest="stage", metavar="<stage>")
+    for name, module in STAGES:
+        p = sub.add_parser(name, help=STAGE_HELP.get(name, ""))
+        p.add_argument("--skip", action="store_true")
+        p.add_argument("--force", action="store_true")
+    p_all = sub.add_parser("all", help=STAGE_HELP["all"])
+    p_all.add_argument("--skip", action="store_true")
+    p_all.add_argument("--force", action="store_true")
+    sub.add_parser("validate", help=STAGE_HELP["validate"])
+    return parser
+
+
+def _collect_overrides(args) -> dict:
+    out = {}
+    for attr, key in OVERRIDES.items():
+        val = getattr(args, attr, None)
+        if val:
+            out[key] = val
+    for item in args.set or []:
+        if "=" not in item:
+            raise LyricSwapError(f"--set 需要 KEY=VALUE，实际：{item!r}",
+                                 hint="例如 --set params.p6.mix_ratio=0.1")
+        k, _, v = item.partition("=")
+        out[k.strip()] = v
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not args.config:
+        print("错误：缺少 --config（或环境变量 LYRIC_SWAP_CONFIG）", file=sys.stderr)
+        return 2
+    try:
+        cfg = load_config(args.config, overrides=_collect_overrides(args))
+    except ConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        if exc.hint:
+            print(f"提示：{exc.hint}", file=sys.stderr)
+        return exc.code
+    except LyricSwapError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return exc.code
+
+    setup_logging(args.log_level or str(cfg.get("log_level", "INFO")))
+    print(config_summary(cfg))
+
+    stage = args.stage
+    if stage is None and args.run_all:
+        stage = "all"
+    if stage is None:
+        parser.print_help()
+        return 2
+
+    if stage == "validate":
+        print("配置校验通过")
+        return 0
+
+    all_stages = stage == "all"
+    try:
+        results = run(cfg, stage=None if all_stages else stage, all_stages=all_stages,
+                      skip=args.skip, force=args.force)
+    except AdapterError as exc:
+        if exc.stderr:
+            print(exc.stderr, file=sys.stderr)
+        print(f"错误：{exc}", file=sys.stderr)
+        if exc.hint:
+            print(f"提示：{exc.hint}", file=sys.stderr)
+        return exc.code
+    except LyricSwapError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        if exc.hint:
+            print(f"提示：{exc.hint}", file=sys.stderr)
+        return exc.code
+    except KeyboardInterrupt:
+        print("已中断", file=sys.stderr)
+        return 130
+
+    print("完成：")
+    for k, v in results.items():
+        print(f"  {k}: {v}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
