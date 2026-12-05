@@ -2,6 +2,11 @@
 
 原来的 validate_config 只查「键/类型/路径」。这里补的是会直接破坏核心不变量、
 或者要等到 P2/P6 才炸的配置；在 `lyric-swap validate` 和每次运行前一次性报清。
+
+注意区分两类约束：
+- 真·核心不变量（hop_s=0.01）写死，不能调；
+- 切片长度/重叠、混响抽头、说话判定阈值等是「可调默认值」，只做范围与关系校验。
+  初版把它们当可调项是对的，上一轮一度把 chunk_s/overlap_s 误做成硬约束，这里改回。
 """
 from __future__ import annotations
 
@@ -87,15 +92,27 @@ def _num(resolved: dict, key: str, default: float) -> float:
 
 
 def _check_invariants(resolved: dict, flat: dict, problems: list[str]) -> None:
-    checks = (
-        ("params.f0.hop_s", 0.01, "f0 帧间隔固定 10ms/帧（100fps），不能改"),
-        ("params.p2.chunk_s", 30.0, "长曲切片固定 30s"),
-        ("params.p2.overlap_s", 2.0, "切片重叠固定 2s"),
-    )
-    for key, want, why in checks:
-        got = _num(resolved, key, want)
-        if abs(got - want) > 1e-9:
-            problems.append(f"核心不变量违反：{key} 必须 {want}，当前 {got}；{why}。应以 config/{key} 改回")
+    # 唯一真正的硬约束：10ms 帧契约（slots 的 f0 帧数按它计算）
+    hop = _num(resolved, "params.f0.hop_s", 0.01)
+    if abs(hop - 0.01) > 1e-9:
+        problems.append(
+            f"核心不变量违反：params.f0.hop_s 必须 0.01，当前 {hop}；"
+            "f0 帧间隔固定 10ms/帧（100fps），slots 帧数契约依赖它。应以 config/params.f0.hop_s 改回"
+        )
+
+    # 切片长度/重叠只是可调默认值：只校验范围与「切片能持续前进」的关系
+    chunk = _num(resolved, "params.p2.chunk_s", 30.0)
+    overlap = _num(resolved, "params.p2.overlap_s", 2.0)
+    if not (5.0 <= chunk <= 300.0):
+        problems.append(
+            f"取值范围错误：params.p2.chunk_s={chunk} 不在 [5, 300] 秒；"
+            "30 只是默认值、不是硬约束，但过短会让切片过碎，过长会拖累单段推理"
+        )
+    if not (0.0 <= overlap < chunk / 2.0):
+        problems.append(
+            f"取值范围错误：params.p2.overlap_s={overlap} 必须满足 0 <= overlap < chunk_s/2（当前 chunk_s={chunk}）；"
+            "重叠过大时切片推进过慢甚至不再前进"
+        )
 
     smin = _num(resolved, "params.p5.stretch_min", 0.8)
     smax = _num(resolved, "params.p5.stretch_max", 1.25)
@@ -106,16 +123,48 @@ def _check_invariants(resolved: dict, flat: dict, problems: list[str]) -> None:
         )
     ranges = (
         ("params.p5.crossfade_ms", 5.0, 10.0, "切字交叉淡化 5–10ms"),
+        ("params.p6.crossfade_ms", 0.0, 50.0, "SVC 分片拼接淡化 0–50ms"),
         ("params.p7.fade_ms", 10.0, 30.0, "句边界淡化 10–30ms"),
         ("params.p7.boundary_shift_ms", -50.0, 50.0, "边界微调 ±50ms"),
         ("params.p6.mix_ratio", 0.0, 1.0, "SVC 特征混合比例 0–1"),
         ("params.p7.reverb_wet", 0.0, 1.0, "混响湿度 0–1"),
         ("params.p2.preview_gain", 0.0, 1.0, "预览增益 0–1"),
+        ("params.p4.speech_min_s", 0.5, 30.0, "参考音频最短分析时长 0.5–30s"),
+        ("params.p4.speech_confidence", 0.0, 1.0, "说话判定置信度 0–1"),
+        ("params.p4.speech_f0_hz", 50.0, 1000.0, "说话判定中位 f0 上限 50–1000Hz"),
+        ("params.p4.speech_max_stable_s", 0.1, 5.0, "说话判定最长稳定音 0.1–5s"),
     )
     for key, lo, hi, why in ranges:
         v = _num(resolved, key, (lo + hi) / 2.0)
         if not (lo - 1e-9 <= v <= hi + 1e-9):
             problems.append(f"取值范围错误：{key}={v} 不在 [{lo}, {hi}]（{why}）；应以 config/{key} 提供合法值")
+
+
+def _check_reverb_taps(resolved: dict, problems: list[str]) -> None:
+    """params.p7.reverb_taps 必须是 list[[延迟毫秒, 增益]]，且取值在合法区间。"""
+    taps = resolved.get("params.p7.reverb_taps")
+    if taps is None:
+        return
+    if not isinstance(taps, list):
+        problems.append("键类型错误：params.p7.reverb_taps 必须是 list[[延迟毫秒, 增益]]；应以 list 提供")
+        return
+    for i, tap in enumerate(taps):
+        if not isinstance(tap, (list, tuple)) or len(tap) != 2:
+            problems.append(
+                f"取值范围错误：params.p7.reverb_taps[{i}] 必须是 [延迟毫秒, 增益] 两元素数组；"
+                "应以 config/params.p7.reverb_taps 提供"
+            )
+            continue
+        try:
+            delay_ms, gain = float(tap[0]), float(tap[1])
+        except (TypeError, ValueError):
+            problems.append(f"取值范围错误：params.p7.reverb_taps[{i}] 含非数值元素；应为 [数值, 数值]")
+            continue
+        if not (0.0 < delay_ms <= 1000.0) or not (0.0 <= gain <= 1.0):
+            problems.append(
+                f"取值范围错误：params.p7.reverb_taps[{i}] = [{delay_ms}, {gain}] 不在 "
+                "0<延迟<=1000ms、0<=增益<=1；应以 config/params.p7.reverb_taps 提供合法抽头"
+            )
 
 
 def _check_tts(resolved: dict, flat: dict, problems: list[str]) -> None:
@@ -185,6 +234,7 @@ def validate_hard_constraints(data: dict, resolved: dict, flat: dict, base_dir: 
     _check_dependencies(problems)
     _check_weights(data, flat, base_dir, problems)
     _check_invariants(resolved, flat, problems)
+    _check_reverb_taps(resolved, problems)
     _check_tts(resolved, flat, problems)
     _check_svc(resolved, flat, problems)
     _check_command_placeholders(resolved, problems)

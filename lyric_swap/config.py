@@ -35,12 +35,10 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
 
     "params.p1.allow_vocals_as_dry": ("bool", False, False, "未配置 dereverb 时是否允许直接用 vocals 当干声（bool，默认 false）"),
 
-    "params.p2.chunk_s": ("float", False, 30.0, "长曲切片长度秒（float）"),
-    "params.p2.overlap_s": ("float", False, 2.0, "切片重叠秒（float）"),
+    "params.p2.chunk_s": ("float", False, 30.0, "长曲切片长度秒（float，默认 30，可调；须落在 5~300s）"),
+    "params.p2.overlap_s": ("float", False, 2.0, "切片重叠秒（float，默认 2，可调；须满足 0 <= overlap < chunk_s/2）"),
     "params.p2.chunked_align": ("bool", False, True, "是否启用分片对齐（bool）"),
-    "params.p2.silence_db": ("float", False, -45.0, "切片切点吸附的静音阈值 dBFS（float）"),
     "params.p2.preview_gain": ("float", False, 0.25, "槽位预览正弦增益（float，0~1）"),
-    "params.p2.force": ("bool", False, False, "允许覆盖已有槽位表（bool）"),
 
     "params.p3.high_note_semitones": ("float", False, 5.0, "高音判定：高于本句中位数多少半音（float）"),
     "params.p3.long_note_s": ("float", False, 0.4, "长音判定秒数（float）"),
@@ -48,6 +46,10 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
 
     "params.p4.duration_tolerance": ("float", False, 0.2, "单句时长偏差容忍度（float，0.2 表示 20%）"),
     "params.p4.max_attempts": ("int", False, 2, "单句最多合成次数（int，含首次）"),
+    "params.p4.speech_min_s": ("float", False, 1.0, "参考音频说话判定的最短分析时长秒（float，0.5~30）"),
+    "params.p4.speech_confidence": ("float", False, 0.35, "参考音频说话判定的自相关置信度阈值（float，0~1）"),
+    "params.p4.speech_f0_hz": ("float", False, 220.0, "参考音频说话判定的中位 f0 上限 Hz（float，50~1000）"),
+    "params.p4.speech_max_stable_s": ("float", False, 0.6, "参考音频说话判定的最长稳定音上限秒（float，0.1~5）"),
 
     "params.p5.crossfade_ms": ("float", False, 7.0, "切字交叉淡化毫秒（float，5~10）"),
     "params.p5.cut_search_ms": ("float", False, 20.0, "切口搜索半径毫秒（float）"),
@@ -58,8 +60,7 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
 
     "params.p6.mix_ratio": ("float", False, 0.0, "SVC 特征检索混合比例（float，0~1；越大越像参考音色、咬字越糊）"),
     "params.p6.chunk_s": ("float", False, 20.0, "SVC 分片长度秒（float）"),
-    "params.p6.silence_db": ("float", False, -45.0, "SVC 分片静音阈值 dBFS（float）"),
-    "params.p6.crossfade_ms": ("float", False, 12.0, "SVC 分片拼接淡化毫秒（float）"),
+    "params.p6.crossfade_ms": ("float", False, 12.0, "SVC 分片拼接淡化毫秒（float，0~50；已接线生效）"),
 
     "params.p7.vocal_gain": ("float", False, 1.2, "人声增益（float）"),
     "params.p7.lufs": ("float", False, -16.0, "伴奏目标响度 LUFS（float）"),
@@ -68,6 +69,8 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
     "params.p7.fade_ms": ("float", False, 20.0, "句边界淡化毫秒（float，10~30）"),
     "params.p7.boundary_shift_ms": ("float", False, 0.0, "句边界微调毫秒（float，-50~50）"),
     "params.p7.reverb_wet": ("float", False, 0.12, "内置混响湿度（float，0~1）"),
+    "params.p7.reverb_taps": ("list", False, [[31.0, 0.55], [47.0, 0.42], [71.0, 0.32], [103.0, 0.22]],
+                              "内置混响抽头（list[[延迟毫秒, 增益]]，可增删；与 p7_mix.DEFAULT_REVERB_TAPS 一致）"),
     "params.p7.ab_segment_s": ("float", False, 2.0, "A/B 文件每段时长秒（float）"),
 }
 

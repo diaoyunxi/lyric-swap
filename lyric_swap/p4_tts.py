@@ -37,16 +37,23 @@ def _read_chars(result: dict, char_json: Path) -> list[dict] | None:
     return None
 
 
-def voice_looks_like_speech(path: str | Path, sr: int) -> tuple[bool, str]:
-    """启发式判断参考音频更像说话而非歌唱。只提示，不阻断。"""
+def voice_looks_like_speech(path: str | Path, sr: int, *,
+                            min_s: float = 1.0, confidence: float = 0.35,
+                            f0_hz: float = 220.0,
+                            max_stable_s: float = 0.6) -> tuple[bool, str]:
+    """启发式判断参考音频更像说话而非歌唱。只提示，不阻断。
+
+    四个阈值原先硬编码（1.0s / 0.35 / 220Hz / 0.6s），现在由 params.p4.speech_* 提供。
+    """
+    hop_s = 0.01
     try:
         x = load_audio(path, sr=sr, mono=True)
     except Exception:
         return False, ""
-    if len(x) < sr * 1.0:
+    if len(x) < sr * min_s:
         return False, ""
-    f0, conf = BuiltinF0Adapter._autocorr_f0(x, sr, 0.01)
-    voiced = f0[conf > 0.35]
+    f0, conf = BuiltinF0Adapter._autocorr_f0(x, sr, hop_s)
+    voiced = f0[conf > confidence]
     if voiced.size < 20:
         return False, ""
     med = float(np.median(voiced))
@@ -54,13 +61,14 @@ def voice_looks_like_speech(path: str | Path, sr: int) -> tuple[bool, str]:
     best = 0
     run = 0
     for f, c in zip(f0, conf):
-        if c > 0.35 and f > 0 and abs(12 * np.log2(f / med)) <= 2:
+        if c > confidence and f > 0 and abs(12 * np.log2(f / med)) <= 2:
             run += 1
             best = max(best, run)
         else:
             run = 0
-    if med < 220 and best * 0.01 < 0.6:
-        return True, f"参考音频中位 f0≈{med:.0f}Hz、最长稳定音≈{best*0.01:.2f}s，更像说话样本"
+    stable_s = best * hop_s
+    if med < f0_hz and stable_s < max_stable_s:
+        return True, f"参考音频中位 f0≈{med:.0f}Hz、最长稳定音≈{stable_s:.2f}s，更像说话样本"
     return False, ""
 
 
@@ -78,7 +86,13 @@ def run(ctx: Context) -> dict:
         changed = [int(x) for x in read_json(work / "changed_lines.json")]
         grouped = group_by_line(slots_new)
         ref = ctx.cfg.get("input.reference_voice")
-        speech_like, why = voice_looks_like_speech(ref, sr)
+        speech_like, why = voice_looks_like_speech(
+            ref, sr,
+            min_s=float(ctx.param("p4.speech_min_s", 1.0)),
+            confidence=float(ctx.param("p4.speech_confidence", 0.35)),
+            f0_hz=float(ctx.param("p4.speech_f0_hz", 220.0)),
+            max_stable_s=float(ctx.param("p4.speech_max_stable_s", 0.6)),
+        )
         if speech_like:
             ctx.logger.warning("%s；说话音色不等于歌唱音色，成品可能偏念白", why)
 

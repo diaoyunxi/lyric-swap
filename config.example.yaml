@@ -22,7 +22,7 @@ params:
   p1:
     allow_vocals_as_dry: false  # bool：未配置 dereverb 时是否允许直接用 vocals 当干声（不建议）
   f0:
-    hop_s: 0.01                 # float：固定 10ms/帧（100fps）
+    hop_s: 0.01                 # float：固定 10ms/帧（100fps），唯一不可调的核心不变量
     confidence_threshold: 0.03  # float：低于该置信度的帧置 0
     median_ms: 30.0             # float：中值滤波窗长
     max_hole_s: 0.05            # float：可线性插值的最长空洞
@@ -32,12 +32,10 @@ params:
     vibrato_max_depth_st: 1.0   # float：颤音最大深度（半音），超过视为滑音保留
     energy_floor: 0.002         # float：能量下限，低于此帧不算有声
   p2:
-    chunk_s: 30.0               # float：长曲切片长度
-    overlap_s: 2.0              # float：切片重叠
+    chunk_s: 30.0               # float：长曲切片长度（默认 30，可调；5~300s）
+    overlap_s: 2.0              # float：切片重叠（默认 2，可调；必须 0 <= overlap < chunk_s/2）
     chunked_align: true         # bool：是否分片对齐
-    silence_db: -45.0           # float：切点吸附的静音阈值
     preview_gain: 0.25          # float：槽位预览正弦增益
-    force: false                # bool：允许覆盖已有槽位表
   p3:
     high_note_semitones: 5.0    # float：高音判定阈值
     long_note_s: 0.4            # float：长音判定秒数
@@ -45,6 +43,10 @@ params:
   p4:
     duration_tolerance: 0.2     # float：单句时长偏差容忍度（0.2=20%）
     max_attempts: 2             # int：单句最多合成次数
+    speech_min_s: 1.0           # float：参考音频说话判定的最短分析时长秒
+    speech_confidence: 0.35     # float：说话判定的自相关置信度阈值（0~1）
+    speech_f0_hz: 220.0         # float：说话判定的中位 f0 上限 Hz（不是歌曲音高）
+    speech_max_stable_s: 0.6    # float：说话判定的最长稳定音上限秒
   p5:
     crossfade_ms: 7.0           # float：切字交叉淡化（建议 5~10）
     cut_search_ms: 20.0         # float：切口搜索半径
@@ -55,8 +57,7 @@ params:
   p6:
     mix_ratio: 0.0              # float，0~1：特征检索混合比例；越大越像参考音色、咬字越糊（建议 0~0.3）
     chunk_s: 20.0               # float：SVC 分片长度
-    silence_db: -45.0           # float：SVC 分片静音阈值
-    crossfade_ms: 12.0          # float：分片拼接淡化
+    crossfade_ms: 12.0          # float：分片拼接淡化毫秒（0~50，已接线生效）
   p7:
     vocal_gain: 1.2             # float：人声增益
     lufs: -16.0                 # float：伴奏目标响度
@@ -65,6 +66,8 @@ params:
     fade_ms: 20.0               # float：句边界淡化（10~30）
     boundary_shift_ms: 0.0      # float：句边界微调（-50~50）
     reverb_wet: 0.12            # float：内置混响湿度
+    reverb_taps: [[31, 0.55], [47, 0.42], [71, 0.32], [103, 0.22]]
+                                # list[[延迟毫秒, 增益]]：内置混响抽头，可增删
     ab_segment_s: 2.0           # float：A/B 每段时长
 
 backends:

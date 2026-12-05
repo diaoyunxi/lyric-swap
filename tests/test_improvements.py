@@ -227,3 +227,76 @@ def test_log_event_writes_jsonl(tmp_path):
     rec = json.loads(lines[-1])
     assert rec["stage"] == "p7" and rec["level"] == "warn"
     assert rec["reason"] == "bad wav"
+
+
+# ---------------------------------------------------------------- 配置键是否真接线
+
+def test_no_phantom_config_keys():
+    """所有声明的 params.* 键都必须被代码真正读取，防止「写了不生效」回归。"""
+    import re
+    from pathlib import Path
+
+    import lyric_swap
+
+    root = Path(lyric_swap.__file__).parent
+    spec = (root / "config.py").read_text(encoding="utf-8")
+    declared = {k[len("params."):]
+                for k in re.findall(r'"(params\.[a-z0-9_.]+)"\s*:\s*\(', spec)}
+    src = "\n".join(p.read_text(encoding="utf-8")
+                    for p in root.rglob("*.py") if p.name != "config.py")
+    used = set(re.findall(r'(?:ctx\.param|cfg\.get)\(\s*["\']([a-z0-9_.]+)["\']', src))
+    used |= {u[len("params."):] for u in used if u.startswith("params.")}
+    phantom = sorted(declared - used)
+    assert not phantom, f"声明了但代码从不读取的假可调键：{phantom}"
+
+
+def test_chunk_overlap_are_ranges_not_fixed_values(tmp_path):
+    data = _base_cfg(tmp_path)
+    data["params"] = {"p2": {"chunk_s": 45.0, "overlap_s": 3.0},
+                      "p6": {"crossfade_ms": 8.0}}
+    cfg = _load(tmp_path, data)
+    assert cfg.get("params.p2.chunk_s") == 45.0
+    assert cfg.get("params.p6.crossfade_ms") == 8.0
+    data["params"]["p2"]["overlap_s"] = 30.0  # >= chunk_s/2，切片不再前进
+    with pytest.raises(ConfigError) as exc:
+        _load(tmp_path, data)
+    assert "overlap" in str(exc.value)
+
+
+def test_p6_crossfade_ms_changes_fade_length():
+    from lyric_swap.p6_svc import crossfade_samples
+
+    sr = 44100
+    long_buf = sr * 5
+    assert crossfade_samples(12.0, sr, sr, sr, long_buf) > 0
+    assert (crossfade_samples(8.0, sr, sr, sr, long_buf)
+            < crossfade_samples(12.0, sr, sr, sr, long_buf))
+    assert crossfade_samples(0.0, sr, sr, sr, long_buf) == 0
+    assert crossfade_samples(12.0, sr, sr, 0, long_buf) == 0  # 起点在 0，无法向前淡化
+
+
+def test_reverb_taps_are_configurable():
+    from lyric_swap.config import SPEC
+    from lyric_swap.p7_mix import DEFAULT_REVERB_TAPS, apply_builtin_reverb
+
+    assert SPEC["params.p7.reverb_taps"][2] == DEFAULT_REVERB_TAPS
+    x = np.zeros(SR, dtype=np.float32)
+    x[1000:2000] = 0.5
+    a = apply_builtin_reverb(x, SR, wet=0.5, taps=DEFAULT_REVERB_TAPS)
+    b = apply_builtin_reverb(x, SR, wet=0.5, taps=[[10.0, 0.9]])
+    c = apply_builtin_reverb(x, SR, wet=0.5, taps=[])
+    assert not np.array_equal(a, b)
+    assert np.all(np.isfinite(c))
+
+
+def test_speech_thresholds_are_configurable(tmp_path):
+    from lyric_swap.p4_tts import voice_looks_like_speech
+
+    p = tmp_path / "ref.wav"
+    t = np.arange(int(2.0 * SR)) / SR
+    sf.write(p, (0.3 * np.sin(2 * np.pi * 150 * t)).astype(np.float32), SR)
+    looks_default, _ = voice_looks_like_speech(p, SR)
+    looks_loose, why = voice_looks_like_speech(p, SR, f0_hz=1000.0, max_stable_s=5.0)
+    assert looks_default is False      # 纯稳定音不像说话
+    assert looks_loose is True         # 放宽两个阈值后判定改变
+    assert "Hz" in why

@@ -19,6 +19,7 @@
 | 9 | P2 重叠切片 f0 后片覆盖前片 | `f0_all[off:end] = f0c[...]` 直接赋值，2s 重叠区的 f0 由最后一个切片决定，可能引入跳变 |
 | 10 | CLI 全局 `--skip/--force` 被子解析器覆盖 | 子解析器同名参数默认值 `False` 覆盖主解析器，`lyric-swap --skip --config x p2` 实际不复用 |
 | 11 | 失败提示分散 | 只有按阶段写死的 `NEXT_STEP`，没有按「现象」给替代方案（八度乱跳 / 念白感 / 咬字糊 / 金属声） |
+| 12 | 4 个配置项「写了不生效」 | `p2.force` / `p2.silence_db` / `p6.silence_db` / `p6.crossfade_ms` 声明在 config 里但代码从不读取；尤其 `p6.crossfade_ms` 写着 12.0，P6 实际用硬编码 `0.012*sr` |
 
 实测记录：初版 `pytest -q` 为 19 passed；端到端冒烟（假后端）P5 报
 `max_boundary_error_ms=40.0`，但流水线仍正常结束，说明该自检确实没有拦截能力。
@@ -28,7 +29,7 @@
 1. **启动期硬约束**（`config_constraints.py`，由 `validate_config` 汇总一次报清）
    - 依赖检查：numpy / scipy / yaml / soundfile
    - 权重检查：新增可选 `input.weights`，并扫描 `backends.*.params` 里疑似权重的路径键
-   - 核心不变量：`hop_s=0.01`、`chunk_s=30`、`overlap_s=2`、伸缩比 0.8–1.25、交叉淡化 5–10ms、句边界淡化 10–30ms、边界微调 ±50ms、`mix_ratio` 0–1
+   - 核心不变量：`hop_s=0.01`、伸缩比 0.8–1.25、交叉淡化 5–10ms、句边界淡化 10–30ms、边界微调 ±50ms、`mix_ratio` 0–1；`chunk_s/overlap_s` 只做范围与关系校验（默认 30/2 可调，见第五节修正）
    - TTS 禁令：命令模板出现 `{pitch}/{f0}/{key}/{melody}` 或 params 出现音高键、开了 `reverb/bgm` → 直接拒绝启动
    - SVC 契约：声明 `supports_external_f0: true` 时命令模板必须含 `{f0}`；`auto_f0` / `key_shift` 不允许被打开
    - 命令模板按后端种类校验必需占位（`{src}` / `{audio}` / `{out_wav}` / `{dst}`）
@@ -58,3 +59,18 @@ python -m pytest -q
 python -m compileall -q lyric_swap tests
 lyric-swap --config config.example.yaml validate   # 应列出所有待填项，非 0 退出
 ```
+
+## 五、后续修正：假可调键、过度约束与阈值外提
+
+对「哪些值是写死的」做了一次逐键核查（扫描 `KEYSPEC` 与 `ctx.param/cfg.get` 调用），修掉四类问题：
+
+1. **删除 3 个从不生效的死键**：`params.p2.force`（CLI 已有 `--force`，重复且误导）、`params.p2.silence_db` / `params.p6.silence_db`（切点吸附用能量最小点，没有 dB 阈值语义）。未知键仍只告警、不阻断，旧配置兼容。
+2. **接线 `params.p6.crossfade_ms`**：抽出 `crossfade_samples()`，P6 分片拼接淡化长度改为按 config 计算，实际值写进 `state.json`。原先配置项写着 12.0，代码里却是 `0.012*sr`。
+3. **`chunk_s/overlap_s` 降级为范围校验**：初版只是可调默认值，上一轮误做成「必须等于 30/2」的硬约束；现改为 `5 <= chunk_s <= 300`、`0 <= overlap_s < chunk_s/2`，仍拦住会让切片不再前进的组合。`hop_s=0.01` 保留为唯一写死的核心不变量。
+4. **把散落的经验阈值提成 config 键**：
+   - `params.p7.reverb_taps`：内置混响抽头（list[[延迟毫秒, 增益]]，默认 31/47/71/103ms 配 0.55/0.42/0.32/0.22）
+   - `params.p4.speech_min_s` / `speech_confidence` / `speech_f0_hz` / `speech_max_stable_s`：参考音频「像说话」判定阈值（原为 1.0s / 0.35 / 220Hz / 0.6s 硬编码）
+
+**仍然写死且合理的**：`sr=44100`（等长/逐样本契约）、`hop_s=0.01`（slots 帧数契约）、`440.0`（A4 半音换算基准）、`builtin` 自相关 `fmin=55/fmax=1100`（兜底搜索范围）。这些是度量衡，不是歌曲音高；旋律 f0 始终来自运行时提取的 `slots.json`。`220Hz` 现在只是 `speech_f0_hz` 的默认值，端到端测试里的 `220+20*i` 仍是假数据。
+
+新增测试 `test_no_phantom_config_keys` 会扫描 KEYSPEC 与代码里的配置读取调用，任何「声明了但没接线」的键都会让 CI 失败。

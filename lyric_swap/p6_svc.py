@@ -44,6 +44,18 @@ def _split_span(audio: np.ndarray, sr: int, start: float, end: float,
     return chunks
 
 
+def crossfade_samples(crossfade_ms: float, sr: int, out_len: int,
+                      s0: int, buf_len: int) -> int:
+    """分片拼接的交叉淡化样本数；受分片长度、起点与缓冲区边界共同钳制。
+
+    初版这里写死 0.012*sr，config 里的 params.p6.crossfade_ms 只是摆设。
+    """
+    if crossfade_ms <= 0 or sr <= 0:
+        return 0
+    raw = int(round(crossfade_ms / 1000.0 * sr))
+    return max(0, min(raw, out_len // 2, s0, buf_len - (s0 + out_len)))
+
+
 def run(ctx: Context) -> dict:
     work = ctx.work
     sr = int(ctx.cfg.get("sr", 44100))
@@ -118,8 +130,8 @@ def run(ctx: Context) -> dict:
                         hint="检查 SVC 是否改变了时长；必要时在 adapter 内部按输入长度裁剪",
                     )
                 out = pad_or_trim(out, len(seg))
-                xf = min(int(0.012 * sr), len(out) // 2, s0, len(vocals_new) - (s0 + len(out)))
-                xf = max(0, xf)
+                xf_ms = float(ctx.param("p6.crossfade_ms", 12.0))
+                xf = crossfade_samples(xf_ms, sr, len(out), s0, len(vocals_new))
                 if xf:
                     w = np.linspace(0, 1, xf)
                     vocals_new[s0:s0 + xf] = vocals_new[s0:s0 + xf] * (1 - w) + out[:xf] * w
@@ -132,5 +144,6 @@ def run(ctx: Context) -> dict:
         if processed == 0:
             raise LyricSwapError("没有可推理的改词片段", hint="检查 changed_lines.json 与 aligned_dry.wav 是否为空")
         save_audio(out_p, vocals_new, sr)
-        info.update({"chunks": processed, "mix_ratio": mix_ratio})
+        info.update({"chunks": processed, "mix_ratio": mix_ratio,
+                     "crossfade_ms": float(ctx.param("p6.crossfade_ms", 12.0))})
     return {"vocals_new": str(out_p), **info}

@@ -15,6 +15,10 @@ from .utils.schema import line_intervals, read_json
 
 STAGE = "p7"
 
+# 内置混响默认抽头：[延迟毫秒, 增益]。与 config.KEYSPEC["params.p7.reverb_taps"] 默认值一致，
+# 可通过 params.p7.reverb_taps 覆盖（测试里有二者一致性断言）。
+DEFAULT_REVERB_TAPS: list[list[float]] = [[31.0, 0.55], [47.0, 0.42], [71.0, 0.32], [103.0, 0.22]]
+
 
 def merge_spans(spans: list[tuple[float, float]], gap_s: float = 0.001) -> list[tuple[float, float]]:
     if not spans:
@@ -52,16 +56,21 @@ def replace_regions(original: np.ndarray, new: np.ndarray,
     return out
 
 
-def apply_builtin_reverb(x: np.ndarray, sr: int, wet: float = 0.12) -> np.ndarray:
-    """轻量多抽头混响，仅用于补新唱段的空间感。"""
+def apply_builtin_reverb(x: np.ndarray, sr: int, wet: float = 0.12,
+                         taps: list | tuple | None = None) -> np.ndarray:
+    """轻量多抽头混响，仅用于补新唱段的空间感。
+
+    taps：[[延迟毫秒, 增益], ...]；None 表示用 DEFAULT_REVERB_TAPS。
+    初版抽头延迟/增益写死在函数里，现在由 params.p7.reverb_taps 提供。
+    """
     if wet <= 0:
         return x
     y = np.array(x, dtype=np.float64, copy=True)
-    taps = ((0.031, 0.55), (0.047, 0.42), (0.071, 0.32), (0.103, 0.22))
-    for delay_s, gain in taps:
-        d = int(round(delay_s * sr))
-        if d < len(y):
-            y[d:] += x[:-d] * gain * wet
+    taps = DEFAULT_REVERB_TAPS if taps is None else taps
+    for delay_ms, gain in taps:
+        d = int(round(float(delay_ms) / 1000.0 * sr))
+        if 0 < d < len(y):
+            y[d:] += x[:-d] * float(gain) * wet
     from scipy.signal import lfilter
 
     y = lfilter([0.25], [1.0, -0.75], y)
@@ -176,7 +185,8 @@ def run(ctx: Context) -> dict:
             if tmp_out.exists():
                 vocals_new = pad_or_trim(load_audio(tmp_out, sr=sr, mono=True), len(vocals))
         elif wet > 0:
-            vocals_new = apply_builtin_reverb(vocals_new, sr, wet)
+            taps = ctx.param("p7.reverb_taps", DEFAULT_REVERB_TAPS)
+            vocals_new = apply_builtin_reverb(vocals_new, sr, wet, taps=taps)
 
         replaced = replace_regions(vocals, pad_or_trim(vocals_new, len(vocals)), regions, sr,
                                    fade_ms=float(ctx.param("p7.fade_ms", 20.0)))

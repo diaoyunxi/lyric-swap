@@ -129,7 +129,7 @@ lyric-swap --config my.yaml --set params.p6.mix_ratio=0.2 p6
 | 键 | 类型 | 默认 | 含义 |
 | --- | --- | --- | --- |
 | `p1.allow_vocals_as_dry` | bool | false | 无 dereverb 时是否允许湿声当干声（不建议） |
-| `f0.hop_s` | float | 0.01 | f0 帧移，固定 10ms |
+| `f0.hop_s` | float | 0.01 | f0 帧移，固定 10ms（唯一不可调的核心不变量） |
 | `f0.confidence_threshold` | float | 0.03 | 置信度阈值，低于置 0 |
 | `f0.median_ms` | float | 30 | 中值滤波窗长 |
 | `f0.max_hole_s` | float | 0.05 | 可插值的最长空洞 |
@@ -137,15 +137,16 @@ lyric-swap --config my.yaml --set params.p6.mix_ratio=0.2 p6
 | `f0.vibrato_min_hz` / `max_hz` | float | 4 / 8 | 颤音频率范围 |
 | `f0.vibrato_max_depth_st` | float | 1.0 | 颤音最大深度（半音） |
 | `f0.energy_floor` | float | 0.002 | 能量下限 |
-| `p2.chunk_s` / `overlap_s` | float | 30 / 2 | 长曲切片与重叠 |
+| `p2.chunk_s` / `overlap_s` | float | 30 / 2 | 长曲切片与重叠（默认值可调：`5<=chunk_s<=300`、`0<=overlap<chunk_s/2`） |
 | `p2.chunked_align` | bool | true | 是否分片对齐 |
-| `p2.silence_db` | float | -45 | 切点静音阈值 |
 | `p2.preview_gain` | float | 0.25 | 预览正弦增益 |
 | `p3.high_note_semitones` | float | 5 | 高音判定阈值 |
 | `p3.long_note_s` | float | 0.4 | 长音判定 |
 | `p3.pinyin_overrides` | dict | {} | 多音字拼音覆盖 |
 | `p4.duration_tolerance` | float | 0.2 | 单句时长偏差容忍度 |
 | `p4.max_attempts` | int | 2 | 单句最多合成次数 |
+| `p4.speech_min_s` / `speech_confidence` | float | 1.0 / 0.35 | 参考音频说话判定：最短分析时长 / 自相关置信度 |
+| `p4.speech_f0_hz` / `speech_max_stable_s` | float | 220 / 0.6 | 说话判定：中位 f0 上限 Hz / 最长稳定音秒（不是歌曲音高） |
 | `p5.crossfade_ms` | float | 7 | 切字交叉淡化 |
 | `p5.cut_search_ms` | float | 20 | 切口搜索半径 |
 | `p5.stretch_min` / `max` | float | 0.8 / 1.25 | 伸缩比硬限制 |
@@ -153,12 +154,13 @@ lyric-swap --config my.yaml --set params.p6.mix_ratio=0.2 p6
 | `p5.stretch_method` | str | phase_vocoder | `phase_vocoder` 或 `wsola` |
 | `p6.mix_ratio` | float | 0.0 | 特征检索混合比，0~1 |
 | `p6.chunk_s` | float | 20 | SVC 分片长度 |
-| `p6.crossfade_ms` | float | 12 | 分片拼接淡化 |
+| `p6.crossfade_ms` | float | 12 | 分片拼接淡化（0~50ms，已接线生效） |
 | `p7.vocal_gain` | float | 1.2 | 人声增益 |
 | `p7.lufs` / `true_peak` / `lra` | float | -16 / -1.5 / 11 | 伴奏响度目标 |
 | `p7.fade_ms` | float | 20 | 句边界淡化 |
 | `p7.boundary_shift_ms` | float | 0 | 句边界微调（±50ms） |
 | `p7.reverb_wet` | float | 0.12 | 内置混响湿度 |
+| `p7.reverb_taps` | list | `[[31,0.55],[47,0.42],[71,0.32],[103,0.22]]` | 混响抽头 `[延迟毫秒, 增益]`，可增删 |
 | `p7.ab_segment_s` | float | 2 | A/B 每段时长 |
 
 ### 后端键
@@ -217,7 +219,7 @@ Python 后端还可直接读取 `{chars}` 数组。
 
 Python 后端可直接返回 `{"chars": [...]}`。时间相对传入音频，程序会加回全局 offset。
 
-长曲按 30s/2s 重叠切片，切点吸附静音；每片只带与该片相交的字。某片失败会回退到
+长曲默认按 30s/2s 重叠切片（`params.p2.chunk_s` / `overlap_s` 可调），切点吸附低能量点；每片只带与该片相交的字。某片失败会回退到
 能量对齐并记录日志，不会静默丢字。
 
 ### f0（f0）
@@ -290,7 +292,7 @@ python -m pytest -q
 
 **启动校验（`lyric-swap --config my.yaml validate` 现在会拦）**
 - 依赖 numpy / scipy / yaml / soundfile；可选 `input.weights` 与 `backends.*.params` 里的权重路径必须存在
-- 核心不变量：`params.f0.hop_s=0.01`、`p2` 30s/2s 切片、伸缩比 0.8–1.25、交叉淡化 5–10ms、句边界淡化 10–30ms、边界微调 ±50ms、`mix_ratio` 0–1
+- 核心不变量：`params.f0.hop_s=0.01`、伸缩比 0.8–1.25、交叉淡化 5–10ms、句边界淡化 10–30ms、边界微调 ±50ms、`mix_ratio` 0–1；`p2.chunk_s/overlap_s` 只做范围/关系校验（默认 30/2 可调）
 - TTS 禁令：命令模板出现 `{pitch}/{f0}/{key}/{melody}`、params 出现音高键、或开启 `reverb/bgm` → 直接拒绝启动（音高只在 P6 注入）
 - SVC 契约：声明 `supports_external_f0: true` 时命令模板必须含 `{f0}`；`auto_f0` / `key_shift` 不允许被打开
 - 命令模板按后端种类校验必需占位：`{src}` / `{audio}` / `{out_wav}` / `{dst}`
@@ -308,6 +310,14 @@ python -m pytest -q
 - 可选键：`input.weights`（list[str]，相对配置文件解析）
 - 新增产物：`work/align_boundaries.json`、`work/log.jsonl`
 - `state.json` 增加 `hint` 与 `reuse_validated` 字段
+
+**后续修正：假可调键与阈值外提**
+- 删除 3 个从不生效的死键：`params.p2.force`（CLI 已有 `--force`）、`params.p2.silence_db` / `params.p6.silence_db`（切点吸附用能量最小点，无 dB 阈值语义）。旧配置写了只告警、不阻断
+- `params.p6.crossfade_ms` 真正接线（抽出 `crossfade_samples()`，不再是硬编码 `0.012*sr`），实际值写进 `state.json`
+- `p2.chunk_s/overlap_s` 从「必须等于 30/2」降级为范围与关系校验；`hop_s=0.01` 仍是唯一写死的核心不变量
+- 经验阈值改为可配：`params.p7.reverb_taps`（混响抽头）、`params.p4.speech_min_s` / `speech_confidence` / `speech_f0_hz` / `speech_max_stable_s`（参考音频「像说话」判定）
+- 新增 `test_no_phantom_config_keys`：扫描 KEYSPEC 与 `ctx.param/cfg.get`，任何「声明了没接线」的键都会让 CI 失败
+- 关于「写死的频率」：`44100` 采样率、`440.0` A4 基准、`builtin` 自相关 `fmin=55/fmax=1100` 是度量衡，写死合理；旋律 f0 来自运行时提取的 `slots.json`，`220Hz` 现只是 `speech_f0_hz` 的默认值，测试里的 `220+20*i` 是假数据
 
 ## 已知限制
 
