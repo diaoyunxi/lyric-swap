@@ -1,0 +1,60 @@
+# 远程初版的问题与本次加固
+
+本文件记录对仓库初版（单次提交 `feat: lyric-swap 歌声改词流水线`）的通读结论，
+以及本次把另一套实现的长处**移植**过来时改了什么。保留初版的 `input.*` 配置结构、
+`builtin` 无权重兜底、`state.json`、`validate` 子命令与 CLI 形态，没有整体替换。
+
+## 一、初版的坏处（均已验证）
+
+| # | 问题 | 证据 / 后果 |
+|---|---|---|
+| 1 | 配置校验只管键、类型、路径，不拦核心不变量 | 给 `backends.tts.command` 写 `{pitch}`、给 `params.f0.hop_s` 写 `0.02`、`stretch_max` 写 `1.6` 都能通过 `validate`；要等 P2/P6 才炸 |
+| 2 | 不查依赖与权重文件 | `soundfile` 缺失会在 `load_audio` 里直接抛 ImportError；`input.model_dir` 只查目录，权重文件不存在不报 |
+| 3 | P5 边界自检形同虚设 | 实跑端到端冒烟，`state.json` 里 `p5.max_boundary_error_ms = 40.0`，恰好等于 `boundary_error_ms` 的搜索半径 40ms；代码只写 `review.json` 不阻断，违反「字级边界误差 < 30ms」 |
+| 4 | 字级切口无偏移上限 | `find_low_energy_point` 搜索半径 20ms 且直接返回最低能量点，切口可漂 ±20ms，DTW 锁不回来 |
+| 5 | P7 边界平移会溢出 | `boundary_shift_ms` 把整句区间整体 ±50ms 平移，替换区间会吃进相邻未改句子，破坏「未改句逐样本一致」 |
+| 6 | A/B 试听是硬切 | `build_ab` 在切换点直接赋整段样本，没有淡化，验收时会听到咔哒声 |
+| 7 | `--skip` 只看文件存在 | 损坏 WAV / 半截 JSON / 采样率不对 / 长度不对的产物都会被静默复用，断点续跑不可靠 |
+| 8 | `slots_new.json` 校验漏字段 | 只校验 `start/end/energy/f0_hz/vuv`，`idx/line/editable/f0_suspect` 被改写不报错；`review.json` 无结构校验，`append_review` 纯追加会重复膨胀 |
+| 9 | P2 重叠切片 f0 后片覆盖前片 | `f0_all[off:end] = f0c[...]` 直接赋值，2s 重叠区的 f0 由最后一个切片决定，可能引入跳变 |
+| 10 | CLI 全局 `--skip/--force` 被子解析器覆盖 | 子解析器同名参数默认值 `False` 覆盖主解析器，`lyric-swap --skip --config x p2` 实际不复用 |
+| 11 | 失败提示分散 | 只有按阶段写死的 `NEXT_STEP`，没有按「现象」给替代方案（八度乱跳 / 念白感 / 咬字糊 / 金属声） |
+
+实测记录：初版 `pytest -q` 为 19 passed；端到端冒烟（假后端）P5 报
+`max_boundary_error_ms=40.0`，但流水线仍正常结束，说明该自检确实没有拦截能力。
+
+## 二、本次移植过来的好处
+
+1. **启动期硬约束**（`config_constraints.py`，由 `validate_config` 汇总一次报清）
+   - 依赖检查：numpy / scipy / yaml / soundfile
+   - 权重检查：新增可选 `input.weights`，并扫描 `backends.*.params` 里疑似权重的路径键
+   - 核心不变量：`hop_s=0.01`、`chunk_s=30`、`overlap_s=2`、伸缩比 0.8–1.25、交叉淡化 5–10ms、句边界淡化 10–30ms、边界微调 ±50ms、`mix_ratio` 0–1
+   - TTS 禁令：命令模板出现 `{pitch}/{f0}/{key}/{melody}` 或 params 出现音高键、开了 `reverb/bgm` → 直接拒绝启动
+   - SVC 契约：声明 `supports_external_f0: true` 时命令模板必须含 `{f0}`；`auto_f0` / `key_shift` 不允许被打开
+   - 命令模板按后端种类校验必需占位（`{src}` / `{audio}` / `{out_wav}` / `{dst}`）
+2. **数据契约加固**（`utils/schema.py`）：P3 只允许改 `char/pinyin`，九个保留字段逐条比对；新增 `validate_review` 与 `ReviewBook` 去重累积；新增 `line_intervals` / `detect_changed_lines`。
+3. **P5 可审计边界**：切口钳制 ±5ms；输出 `align_boundaries.json`（每字名义/实际边界、切口偏移、伸缩比、误差 ms）；切口误差 > 30ms 直接抛错；音频起音检测降级为 advisory review（因为它是无权重启发式，误差被搜索半径主导）。
+4. **P7 局部替换安全**：`clamp_shift_to_line` 把 ±50ms 微调钳制回名义句区间；`build_ab` 切换处加 smoothstep 淡化。
+5. **断点续跑校验**（`utils/reuse.py`）：`--skip` 前按阶段校验 WAV 采样率/长度/有限值/削波、JSON 可解析与 slots/review 契约；不通过就打日志并自动重跑该阶段。
+6. **P2 f0 帧合并**：重叠切片逐帧平均 f0、取最大置信度，不再后片覆盖前片。
+7. **结构化日志与失败回退**（`utils/log.py` / `pipeline.py`）：`work/log.jsonl` 记录 start/done/error 与耗时；`FALLBACK_RULES` 按现象追加可执行建议。
+8. **CLI 修复**：子解析器 `--skip/--force` 改用 `argparse.SUPPRESS`，全局参数不再被覆盖。
+
+## 三、保留的初版优点（没有推倒重来）
+
+- `input.*` / `params.*` 配置分层、`LYRIC_SWAP__*` 环境变量、`--set` 覆盖优先级
+- `backend=builtin` 的能量对齐 / 自相关 f0 无权重兜底，便于跑通链路与自检
+- 歌词解析支持内联拼音 `重(zhong4)要` 与 `pinyin_overrides`，跨语言/数字明确拒绝
+- `CommandAdapter` 的 shlex 安全替换、缺占位检测、超时、上游 stdout/stderr 原样透传
+- `PythonAdapter` 的关键字参数签名兼容、`supports_external_f0` / `set_f0_curve` 契约
+- `state.json` 阶段状态、`validate` 子命令、`reverb` / `dereverb` 可选后端
+- 半音域 f0 后处理（guard reference、颤音速率/深度判定、滑音保留）
+
+## 四、验证
+
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest -q
+python -m compileall -q lyric_swap tests
+lyric-swap --config config.example.yaml validate   # 应列出所有待填项，非 0 退出
+```

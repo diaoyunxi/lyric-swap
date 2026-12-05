@@ -284,6 +284,31 @@ python -m pytest -q
 7. 配置缺项/类型错/路径不存在时报错可读；
 8. 另有一条 P1→P7 的端到端冒烟测试（假后端，仅验证接线）。
 
+## 本次加固（相对初版）
+
+保留初版的 `input.*` 分层、`builtin` 无权重兜底、`state.json` 与 CLI 形态，补上了几处会破坏核心不变量或让断点续跑不可靠的缺口，完整评审见 [docs/IMPROVEMENTS.md](docs/IMPROVEMENTS.md)。
+
+**启动校验（`lyric-swap --config my.yaml validate` 现在会拦）**
+- 依赖 numpy / scipy / yaml / soundfile；可选 `input.weights` 与 `backends.*.params` 里的权重路径必须存在
+- 核心不变量：`params.f0.hop_s=0.01`、`p2` 30s/2s 切片、伸缩比 0.8–1.25、交叉淡化 5–10ms、句边界淡化 10–30ms、边界微调 ±50ms、`mix_ratio` 0–1
+- TTS 禁令：命令模板出现 `{pitch}/{f0}/{key}/{melody}`、params 出现音高键、或开启 `reverb/bgm` → 直接拒绝启动（音高只在 P6 注入）
+- SVC 契约：声明 `supports_external_f0: true` 时命令模板必须含 `{f0}`；`auto_f0` / `key_shift` 不允许被打开
+- 命令模板按后端种类校验必需占位：`{src}` / `{audio}` / `{out_wav}` / `{dst}`
+
+**运行期**
+- `slots_new.json` 只允许改 `char/pinyin`，九个保留字段（含 `idx/line/editable/f0_suspect`）逐条比对；`review.json` 有结构校验并按 `(idx,type)` 去重累积
+- P5 切口钳制 ±5ms，新增 `work/align_boundaries.json`（每字名义/实际边界、切口偏移、伸缩比、误差 ms）；切口误差 >30ms 直接报错。音频起音检测降级为 advisory review（无权重启发式，误差被搜索半径主导）
+- P7 `boundary_shift_ms` 钳制回名义句区间，不再侵占未改句子；`ab_compare.wav` 切换处加 smoothstep 淡化
+- `--skip` 复用前按阶段校验 WAV 采样率/长度/削波与 JSON 数据契约，不通过就打日志并自动重跑该阶段
+- P2 重叠切片的 f0 改为逐帧平均 + 置信度取最大，不再后片覆盖前片
+- `work/log.jsonl` 记录阶段 start/done/error 与耗时；失败时按现象追加回退建议（八度乱跳 / 念白感 / 咬字糊 / 金属声 / 字数不等）
+- 修复全局 `--skip/--force` 被子解析器同名参数覆盖的问题
+
+**新增/变更项**
+- 可选键：`input.weights`（list[str]，相对配置文件解析）
+- 新增产物：`work/align_boundaries.json`、`work/log.jsonl`
+- `state.json` 增加 `hint` 与 `reuse_validated` 字段
+
 ## 已知限制
 
 - 说话音色 ≠ 歌唱音色：零样本 TTS 的参考音频即使很像，唱起来也会变；这是模型能力问题，不是参数能完全解决的。

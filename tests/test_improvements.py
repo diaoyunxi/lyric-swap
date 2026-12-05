@@ -1,0 +1,229 @@
+"""针对本次加固的自检：不依赖任何模型权重。"""
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+import yaml
+
+from lyric_swap import config_constraints
+from lyric_swap.cli import build_parser
+from lyric_swap.config import ConfigError, load_config
+from lyric_swap.p5_align import process_line
+from lyric_swap.p7_mix import build_ab, clamp_shift_to_line, replace_regions
+from lyric_swap.utils.audio import find_low_energy_point
+from lyric_swap.utils.log import log_event, set_event_log_dir
+from lyric_swap.utils.reuse import validate_stage_artifacts
+from lyric_swap.utils.schema import (ReviewBook, SlotFormatError, detect_changed_lines,
+                                     line_intervals, validate_new_slots, validate_review)
+from tests.helpers import make_slots, silence, tone
+
+SR = 44100
+
+
+def _base_cfg(tmp_path: Path) -> dict:
+    song = tmp_path / "song.wav"
+    lyr = tmp_path / "lyrics.txt"
+    new = tmp_path / "new.txt"
+    ref = tmp_path / "ref.wav"
+    for p in (song, lyr, new, ref):
+        p.write_bytes(b"x")
+    return {
+        "input": {"song": str(song), "lyrics": str(lyr), "new_lyrics": str(new),
+                  "reference_voice": str(ref)},
+        "work_dir": str(tmp_path / "work"),
+        "sr": 44100,
+        "backends": {
+            "separate": {"backend": "command", "command": "sep --src {src} --dst {instrumental}"},
+            "align": {"backend": "builtin"},
+            "f0": {"backend": "builtin"},
+            "tts": {"backend": "command", "command": "tts --out {out_wav}"},
+            "svc": {"backend": "command", "command": "svc --src {src} --dst {dst} --f0 {f0}",
+                    "supports_external_f0": True},
+        },
+    }
+
+
+def _load(tmp_path: Path, data: dict):
+    p = tmp_path / "c.yaml"
+    p.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    return load_config(p)
+
+
+# ---------------------------------------------------------------- 配置硬约束
+
+def test_config_rejects_tts_pitch_placeholder(tmp_path):
+    data = _base_cfg(tmp_path)
+    data["backends"]["tts"]["command"] = "tts --pitch {pitch} --out {out_wav}"
+    with pytest.raises(ConfigError) as exc:
+        _load(tmp_path, data)
+    assert "音高" in str(exc.value) or "TTS" in str(exc.value)
+
+
+def test_config_rejects_broken_invariants(tmp_path):
+    data = _base_cfg(tmp_path)
+    data["params"] = {"f0": {"hop_s": 0.02}, "p5": {"stretch_max": 1.6}}
+    with pytest.raises(ConfigError) as exc:
+        _load(tmp_path, data)
+    msg = str(exc.value)
+    assert "hop_s" in msg and "核心不变量" in msg
+    assert "0.8" in msg or "stretch" in msg
+
+
+def test_config_rejects_missing_weight(tmp_path):
+    data = _base_cfg(tmp_path)
+    data["input"]["weights"] = ["nope.pt"]
+    with pytest.raises(ConfigError) as exc:
+        _load(tmp_path, data)
+    assert "缺权重" in str(exc.value) and "nope.pt" in str(exc.value)
+
+
+def test_config_accepts_existing_weight(tmp_path):
+    data = _base_cfg(tmp_path)
+    w = tmp_path / "ok.pt"
+    w.write_bytes(b"x")
+    data["input"]["weights"] = [str(w)]
+    cfg = _load(tmp_path, data)
+    assert cfg.get("input.weights") == [str(w)]
+
+
+def test_dependency_check_reports_missing(monkeypatch, tmp_path):
+    real = config_constraints.importlib.util.find_spec
+    with monkeypatch.context() as m:
+        m.setattr(config_constraints.importlib.util, "find_spec",
+                  lambda name: None if name == "soundfile" else real(name))
+        problems = config_constraints.validate_hard_constraints({}, {}, {}, tmp_path)
+    assert any("缺依赖" in p and "soundfile" in p for p in problems)
+
+
+# ---------------------------------------------------------------- 数据契约
+
+@pytest.mark.parametrize("key,value", [("idx", 99), ("line", 7), ("editable", False),
+                                       ("f0_suspect", True)])
+def test_new_slots_preserve_all_metadata(key, value):
+    original = make_slots(3)
+    new = copy.deepcopy(original)
+    new[0][key] = value
+    with pytest.raises(SlotFormatError) as exc:
+        validate_new_slots(original, new)
+    assert key in str(exc.value)
+
+
+def test_review_dedup_and_structure(tmp_path):
+    book = ReviewBook(tmp_path / "review.json")
+    item = {"type": "f0_suspect", "idx": 3, "line": 1, "message": "八度可疑"}
+    assert book.add(item) is True
+    assert book.add(dict(item)) is False
+    book.save()
+    data = json.loads((tmp_path / "review.json").read_text(encoding="utf-8"))
+    assert len(data) == 1
+    assert validate_review(data) == data
+    with pytest.raises(SlotFormatError):
+        validate_review([{"oops": 1}])
+
+
+def test_line_intervals_and_changed_lines():
+    slots = make_slots(4, dur=0.3, line=1)
+    for s in slots[2:]:
+        s["line"] = 2
+    intervals = line_intervals(slots, [2])
+    assert intervals[2] == (slots[2]["start"], slots[3]["end"])
+    new = copy.deepcopy(slots)
+    new[2]["char"] = "新"
+    assert detect_changed_lines(slots, new) == [2]
+
+
+# ---------------------------------------------------------------- P5 / P7
+
+def test_low_energy_point_shift_is_capped():
+    rng = np.random.default_rng(1)
+    x = rng.normal(0, 0.01, SR * 2).astype(np.float32)
+    center = SR
+    idx = find_low_energy_point(x, center, SR, search_ms=20.0, max_shift_ms=5.0)
+    assert abs(idx - center) <= int(0.005 * SR) + 1
+
+
+def test_p5_boundaries_metadata_within_limit():
+    slots = make_slots(3, dur=0.3)
+    pieces = []
+    for _ in slots:
+        pieces.append(tone(220.0, 0.28))
+        pieces.append(silence(0.02))
+    tts = np.concatenate(pieces)
+    char_ts, pos = [], 0.0
+    for _ in slots:
+        char_ts.append({"char": "啊", "start": pos, "end": pos + 0.29})
+        pos += 0.3
+    collected: list[dict] = []
+    _buf, ratios = process_line(tts, char_ts, slots, SR, collect=collected)
+    assert len(collected) == len(slots)
+    assert all(abs(b["cut_shift_ms"]) <= 5.0 for b in collected)
+    assert all(0.8 <= r <= 1.25 for r in ratios)
+
+
+@pytest.mark.parametrize("shift_s", [0.05, -0.05])
+def test_p7_boundary_shift_never_overflows_line(shift_s):
+    nominal_s, nominal_e = 1.0, 1.4
+    s, e = clamp_shift_to_line(nominal_s, nominal_e, shift_s)
+    assert nominal_s <= s < e <= nominal_e
+
+
+@pytest.mark.parametrize("shift_ms", [50.0, -50.0])
+def test_p7_shift_keeps_unchanged_regions_bit_identical(shift_ms):
+    rng = np.random.default_rng(7)
+    vocals = (rng.normal(0, 0.05, SR * 3)).astype(np.float32)
+    new = (rng.normal(0, 0.05, SR * 3)).astype(np.float32)
+    nominal_s, nominal_e = 1.0, 1.4
+    s, e = clamp_shift_to_line(nominal_s, nominal_e, shift_ms / 1000.0)
+    regions = [(int(round(s * SR)), int(round(e * SR)))]
+    out = replace_regions(vocals, new, regions, SR, fade_ms=20)
+    a, b = int(round(nominal_s * SR)), int(round(nominal_e * SR))
+    assert np.array_equal(out[:a], vocals[:a])
+    assert np.array_equal(out[b:], vocals[b:])
+
+
+def test_ab_switch_is_smoothed():
+    original = np.zeros(SR * 2, dtype=np.float32)
+    new = np.full(SR * 2, 0.5, dtype=np.float32)
+    regions = [(0, SR * 2)]
+    ab = build_ab(original, new, regions, SR, segment_s=0.5, fade_ms=20)
+    # 切换点附近不应出现 0 -> 0.5 的硬跳
+    boundary = int(0.5 * SR)
+    hard = np.concatenate([np.zeros(boundary, dtype=np.float32),
+                           np.full(len(ab) - boundary, 0.5, dtype=np.float32)])
+    assert float(np.max(np.abs(np.diff(ab)))) < float(np.max(np.abs(np.diff(hard))))
+
+
+# ---------------------------------------------------------------- 断点续跑 / CLI
+
+def test_skip_reuse_rejects_corrupt_json(tmp_path):
+    cfg = _load(tmp_path, _base_cfg(tmp_path))
+    (cfg.work_dir / "slots.json").write_text("{ not json", encoding="utf-8")
+    problems = validate_stage_artifacts("p2", cfg.work_dir, cfg)
+    assert any("slots.json" in p for p in problems)
+
+
+def test_skip_reuse_rejects_wrong_sample_rate(tmp_path):
+    cfg = _load(tmp_path, _base_cfg(tmp_path))
+    sf.write(cfg.work_dir / "aligned_dry.wav", np.zeros(1000, dtype=np.float32), 22050)
+    problems = validate_stage_artifacts("p5", cfg.work_dir, cfg)
+    assert any("采样率" in p for p in problems)
+
+
+def test_cli_global_skip_not_overridden_by_subparser():
+    args = build_parser().parse_args(["--skip", "--config", "x.yaml", "p2"])
+    assert args.skip is True
+    assert args.stage == "p2"
+
+
+def test_log_event_writes_jsonl(tmp_path):
+    set_event_log_dir(tmp_path / "work")
+    log_event("p7", "warn", event="reuse_rejected", reason="bad wav")
+    lines = (tmp_path / "work" / "log.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    rec = json.loads(lines[-1])
+    assert rec["stage"] == "p7" and rec["level"] == "warn"
+    assert rec["reason"] == "bad wav"
