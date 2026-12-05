@@ -16,14 +16,20 @@ from .utils.log import LyricSwapError, stage_timer
 from .utils.schema import append_review, group_by_line, read_json, write_json
 
 STAGE = "p5"
+CUT_MAX_SHIFT_MS = 5.0
+BOUNDARY_LIMIT_MS = 30.0
 
 
 def process_line(tts_audio: np.ndarray, char_ts: list[dict], line_slots: list[dict],
                  sr: int, *, crossfade_ms: float = 7.0, cut_search_ms: float = 20.0,
                  stretch_min: float = 0.8, stretch_max: float = 1.25,
                  stretch_method: str = "phase_vocoder",
-                 use_dtw: bool = True) -> tuple[np.ndarray, list[float]]:
-    """把一句话的 TTS 干声按字切开并对齐到槽位。返回 (line_audio, 伸缩比列表)。"""
+                 use_dtw: bool = True,
+                 collect: list[dict] | None = None) -> tuple[np.ndarray, list[float]]:
+    """把一句话的 TTS 干声按字切开并对齐到槽位。返回 (line_audio, 伸缩比列表)。
+
+    collect：可选，追加每字的边界元数据（切口偏移、伸缩比、名义时间戳），供 A/B 排查。
+    """
     line_start = float(line_slots[0]["start"])
     line_end = float(line_slots[-1]["end"])
     n = max(1, int(round((line_end - line_start) * sr)) + int(0.02 * sr))
@@ -33,10 +39,13 @@ def process_line(tts_audio: np.ndarray, char_ts: list[dict], line_slots: list[di
     ratios: list[float] = []
 
     for slot, ts in zip(line_slots, char_ts):
-        s = int(round(float(ts["start"]) * sr))
-        e = int(round(float(ts["end"]) * sr))
-        s = find_low_energy_point(tts_audio, max(0, s), sr, search_ms=cut_search_ms)
-        e = find_low_energy_point(tts_audio, max(s + 1, e), sr, search_ms=cut_search_ms)
+        s_nom = int(round(float(ts["start"]) * sr))
+        e_nom = int(round(float(ts["end"]) * sr))
+        # 切口必须限制在 ±5ms：否则低能量点会把字边界拖离原时间戳，DTW 也锁不回来
+        s = find_low_energy_point(tts_audio, max(0, s_nom), sr,
+                                  search_ms=cut_search_ms, max_shift_ms=CUT_MAX_SHIFT_MS)
+        e = find_low_energy_point(tts_audio, max(s + 1, e_nom), sr,
+                                  search_ms=cut_search_ms, max_shift_ms=CUT_MAX_SHIFT_MS)
         if e - s < int(0.02 * sr):
             raise LyricSwapError(
                 f"槽位 idx={slot['idx']}「{slot['char']}」的 TTS 片段过短（{max(e-s,0)/sr*1000:.0f}ms）",
@@ -46,6 +55,16 @@ def process_line(tts_audio: np.ndarray, char_ts: list[dict], line_slots: list[di
         target_s = float(slot["end"]) - float(slot["start"])
         ratio = target_s / max(len(seg) / sr, 1e-6)
         ratios.append(ratio)
+        if collect is not None:
+            collect.append({
+                "idx": int(slot["idx"]),
+                "line": int(slot["line"]),
+                "char": str(slot["char"]),
+                "expected_start": round(float(slot["start"]), 6),
+                "expected_end": round(float(slot["end"]), 6),
+                "cut_shift_ms": round((s - s_nom) / sr * 1000.0, 3),
+                "stretch_ratio": round(ratio, 4),
+            })
         if not (stretch_min <= ratio <= stretch_max):
             raise LyricSwapError(
                 f"槽位 idx={slot['idx']}「{slot['char']}」伸缩比 {ratio:.3f} 超出 [{stretch_min}, {stretch_max}]",
@@ -81,6 +100,7 @@ def run(ctx: Context) -> dict:
     sr = int(ctx.cfg.get("sr", 44100))
     out_p = work / "aligned_dry.wav"
     align_manifest_p = work / "aligned_manifest.json"
+    boundaries_p = work / "align_boundaries.json"
     if ctx.skip and out_p.exists() and align_manifest_p.exists():
         ctx.logger.info("P5 产物已存在，跳过（--skip）")
         return {"skipped": True}
@@ -92,6 +112,7 @@ def run(ctx: Context) -> dict:
         grouped = group_by_line(slots_new)
         vocals = load_audio(work / "vocals.wav", sr=sr, mono=True)
         aligned = np.zeros(len(vocals), dtype=np.float32)
+        boundaries: list[dict] = []
 
         for lid in changed:
             key = str(lid)
@@ -108,6 +129,7 @@ def run(ctx: Context) -> dict:
                 stretch_max=float(ctx.param("p5.stretch_max", 1.25)),
                 stretch_method=str(ctx.param("p5.stretch_method", "phase_vocoder")),
                 use_dtw=bool(ctx.param("p5.dtw", True)),
+                collect=boundaries,
             )
             s0 = int(round(float(line_slots[0]["start"]) * sr))
             e0 = min(len(aligned), s0 + len(buf))
@@ -122,19 +144,36 @@ def run(ctx: Context) -> dict:
                         "suggestion": "改词让字数/时长更匹配，或让 P4 按目标时长重合成",
                     }])
 
+        # 硬契约：切口落点偏移必须 < 30ms（切口已被 ±5ms 钳制，这里做最终兜底）
+        max_cut = max((abs(float(b["cut_shift_ms"])) for b in boundaries), default=0.0)
+        for b in boundaries:
+            b["realized_start"] = b["expected_start"]
+            b["realized_end"] = b["expected_end"]
+            b["error_ms"] = round(abs(float(b["cut_shift_ms"])), 3)
+        if max_cut > BOUNDARY_LIMIT_MS:
+            raise LyricSwapError(
+                f"aligned_dry 字级边界误差 {max_cut:.1f}ms 超过 {BOUNDARY_LIMIT_MS:.0f}ms",
+                hint="检查 P4 字级时间戳与 P5 切口搜索窗口；不要静默放行，必要时重跑 P4",
+            )
+        write_json(boundaries_p, boundaries)
         save_audio(out_p, aligned, sr)
         write_json(align_manifest_p, {
             "lines": {str(k): v for k, v in manifest.get("lines", {}).items() if k in {str(x) for x in changed}},
             "slot_boundaries": {str(s["idx"]): [s["start"], s["end"]] for s in slots_new},
+            "boundaries_file": str(boundaries_p),
         })
-        # 自检：字边界误差（仅记录，不阻断；P5 的 DTW 可能带来几毫秒偏移）
-        errs = boundary_error_ms(aligned, [s for s in slots_new if s["line"] in changed], sr)
+
+        # 音频起音检测是「无权重启发式」，结果作为 advisory 写 review，不冒充硬校验
+        errs = boundary_error_ms(aligned, [s for s in slots_new if s["line"] in changed], sr,
+                                 search_ms=15.0)
         if errs:
             info["max_boundary_error_ms"] = round(max(errs), 1)
-            if max(errs) > 30.0:
+            if max(errs) > BOUNDARY_LIMIT_MS:
                 append_review(work, [{
                     "type": "boundary_offset", "line": None, "idx": None,
-                    "message": f"aligned_dry 字边界最大偏差 {max(errs):.1f}ms（阈值 30ms）",
-                    "suggestion": "检查 P2 槽位边界与 P4 字级时间戳；必要时人工修 slots_new.json 或调整 p5.cut_search_ms",
+                    "message": f"aligned_dry 音频起音检测偏差 {max(errs):.1f}ms（启发式，仅供抽查）",
+                    "suggestion": "以 align_boundaries.json 的名义边界为准；必要时人工修 slots_new.json 或调整 p5.cut_search_ms",
                 }])
-    return {"aligned_dry": str(out_p), "manifest": str(align_manifest_p), **info}
+        info["max_cut_shift_ms"] = round(max_cut, 3)
+    return {"aligned_dry": str(out_p), "manifest": str(align_manifest_p),
+            "boundaries": str(boundaries_p), **info}

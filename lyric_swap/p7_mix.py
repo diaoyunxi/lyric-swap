@@ -11,7 +11,7 @@ from .runtime import Context
 from .utils.audio import (db, integrated_loudness, load_audio, normalize_lufs,
                           pad_or_trim, peak, save_audio, to_stereo, true_peak)
 from .utils.log import LyricSwapError, stage_timer
-from .utils.schema import group_by_line, read_json
+from .utils.schema import line_intervals, read_json
 
 STAGE = "p7"
 
@@ -94,19 +94,43 @@ def mix_final(vocals: np.ndarray, instrumental: np.ndarray, sr: int = 44100,
 
 
 def build_ab(original: np.ndarray, new: np.ndarray, regions: list[tuple[int, int]],
-             sr: int, segment_s: float = 2.0) -> np.ndarray:
+             sr: int, segment_s: float = 2.0, fade_ms: float = 20.0) -> np.ndarray:
+    """改词区间内原唱 <-> 新唱交替；切换处做 smoothstep 淡化，避免硬切咔哒声。"""
     out = np.array(original, copy=True)
     seg = max(1, int(round(segment_s * sr)))
+    fade = max(1, int(round(fade_ms / 1000.0 * sr)))
     for s, e in merge_spans(regions):
-        pos = int(s)
+        start = int(s)
+        pos = start
         use_new = True
         while pos < e:
             end = min(pos + seg, e)
             src = new if use_new else original
-            out[pos:end] = src[pos:end]
+            block = np.array(src[pos:end], dtype=np.float64, copy=True)
+            # 与上一段「已写入的尾部」交叉淡化；out[pos:] 尚未写入，不能拿它当淡化起点
+            f = min(fade, end - pos, pos - start)
+            if f > 0:
+                x = np.linspace(0.0, 1.0, f, dtype=np.float64)
+                w = x * x * (3.0 - 2.0 * x)
+                tail = out[pos - f:pos]
+                block[:f] = tail * (1 - w) + block[:f] * w
+            out[pos:end] = block
             pos = end
             use_new = not use_new
     return out
+
+
+def clamp_shift_to_line(nominal_s: float, nominal_e: float, shift_s: float) -> tuple[float, float]:
+    """句边界允许 ±50ms 微调，但必须钳制回名义句区间。
+
+    否则平移后的替换区间会溢出到相邻未改句子，破坏「未改句子逐样本复用原唱」。
+    """
+    lo, hi = float(nominal_s), float(nominal_e)
+    s = float(np.clip(lo + shift_s, lo, hi))
+    e = float(np.clip(hi + shift_s, lo, hi))
+    if e <= s:
+        return lo, hi
+    return s, e
 
 
 def run(ctx: Context) -> dict:
@@ -121,18 +145,22 @@ def run(ctx: Context) -> dict:
     with stage_timer(ctx.logger, "p7_mix") as info:
         slots_new = read_json(work / "slots_new.json")
         changed = [int(x) for x in read_json(work / "changed_lines.json")]
-        grouped = group_by_line(slots_new)
         vocals = load_audio(work / "vocals.wav", sr=sr, mono=True)
         vocals_new = load_audio(work / "vocals_new.wav", sr=sr, mono=True)
         instrumental = load_audio(work / "instrumental.wav", sr=sr, mono=True)
 
-        shift = float(ctx.param("p7.boundary_shift_ms", 0.0))
-        shift = float(np.clip(shift, -50.0, 50.0))
-        spans = []
+        shift_ms = float(np.clip(float(ctx.param("p7.boundary_shift_ms", 0.0)), -50.0, 50.0))
+        shift_s = shift_ms / 1000.0
+        intervals = line_intervals(slots_new, changed)
+        spans: list[tuple[float, float]] = []
         for lid in changed:
-            s = float(grouped[lid][0]["start"]) * sr + shift / 1000.0 * sr
-            e = float(grouped[lid][-1]["end"]) * sr + shift / 1000.0 * sr
-            spans.append((s, e))
+            if lid not in intervals:
+                raise LyricSwapError(f"句 {lid} 在 slots_new.json 中不存在", hint="重跑 P3 生成 changed_lines.json")
+            nominal_s, nominal_e = intervals[lid]
+            s, e = clamp_shift_to_line(nominal_s, nominal_e, shift_s)
+            spans.append((s * sr, e * sr))
+        if shift_ms:
+            ctx.logger.info("句边界微调 %+.1fms（已钳制回名义句区间，不侵占未改句子）", shift_ms)
         regions = [(int(round(s)), int(round(e))) for s, e in merge_spans(spans)]
 
         # 只给新唱段补空间感，未改句子的样本必须保持逐样本一致
@@ -162,7 +190,11 @@ def run(ctx: Context) -> dict:
         )
         save_audio(final_p, mix, sr)
 
-        ab = build_ab(vocals, replaced, regions, sr, float(ctx.param("p7.ab_segment_s", 2.0)))
+        ab = build_ab(vocals, replaced, regions, sr,
+                      float(ctx.param("p7.ab_segment_s", 2.0)),
+                      fade_ms=float(ctx.param("p7.fade_ms", 20.0)))
         save_audio(ab_p, to_stereo(ab), sr)
         info.update(mix_info)
+        info["boundary_shift_ms"] = shift_ms
+        info["regions"] = len(regions)
     return {"final": str(final_p), "ab_compare": str(ab_p), **info}

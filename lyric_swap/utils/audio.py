@@ -155,14 +155,20 @@ def rms_envelope(x: np.ndarray, sr: int = SR, hop_s: float = 0.01) -> np.ndarray
 
 
 def find_low_energy_point(x: np.ndarray, center: int, sr: int = SR,
-                          search_ms: float = 20.0, prefer: str = "min") -> int:
-    """在 center 附近找能量最低的样本点，用于切口/切片边界。"""
+                          search_ms: float = 20.0, prefer: str = "min",
+                          max_shift_ms: float | None = None) -> int:
+    """在 center 附近找能量最低的样本点，用于切口/切片边界。
+
+    max_shift_ms：落点相对 center 的最大偏移（毫秒）。P5 字级切口必须限制在
+    ±5ms 内，否则低能量点会把字边界拖离原时间戳，DTW 也锁不回来。
+    """
     x = to_mono(x)
+    center = int(min(max(center, 0), len(x)))
     radius = max(1, int(round(search_ms * sr / 1000.0)))
     lo = max(0, center - radius)
     hi = min(len(x), center + radius + 1)
     if hi - lo <= 2:
-        return int(min(max(center, 0), len(x)))
+        return center
     seg = np.abs(x[lo:hi])
     win = max(1, int(round(0.002 * sr)))
     if win > 1 and len(seg) > win:
@@ -175,7 +181,10 @@ def find_low_energy_point(x: np.ndarray, center: int, sr: int = SR,
         thr = smooth.min() * 1.5 + 1e-12
         candidates = np.where(smooth <= thr)[0]
         idx = lo + int(candidates[0]) if len(candidates) else idx
-    return idx
+    if max_shift_ms is not None:
+        cap = max(0, int(round(max_shift_ms * sr / 1000.0)))
+        idx = int(np.clip(idx, center - cap, center + cap))
+    return int(min(max(idx, 0), len(x)))
 
 
 def silent_regions(x: np.ndarray, sr: int = SR, hop_s: float = 0.01,

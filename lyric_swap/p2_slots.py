@@ -198,6 +198,10 @@ def run(ctx: Context) -> dict:
         total_frames = max(1, int(round(len(dry) / sr / hop_s)))
         f0_all = np.zeros(total_frames, dtype=np.float64)
         conf_all = np.zeros(total_frames, dtype=np.float64)
+        # 重叠切片不再「后片覆盖前片」：逐帧平均 f0、取最大置信度，避免重叠区跳变
+        f0_acc = np.zeros(total_frames, dtype=np.float64)
+        conf_acc = np.zeros(total_frames, dtype=np.float64)
+        frame_cnt = np.zeros(total_frames, dtype=np.float64)
         for ci, (cs, ce) in enumerate(chunks):
             chunk_wav = work / "chunks" / f"f0_{ci:03d}.wav"
             chunk_wav.parent.mkdir(parents=True, exist_ok=True)
@@ -209,13 +213,19 @@ def run(ctx: Context) -> dict:
             confc = pad_or_trim(confc, expect) if len(confc) != expect else confc
             off = int(round(cs / hop_s))
             end = min(total_frames, off + expect)
-            f0_all[off:end] = f0c[:end - off]
-            conf_all[off:end] = confc[:end - off]
+            take = max(0, end - off)
+            if take:
+                f0_acc[off:end] += f0c[:take]
+                conf_acc[off:end] = np.maximum(conf_acc[off:end], confc[:take])
+                frame_cnt[off:end] += 1.0
             if ci == 0 and np.count_nonzero(confc) == 0:
                 raise LyricSwapError(
                     "f0 adapter 返回的置信度全为 0",
                     hint="检查 f0 后端是否使用 vocals_dry.wav、是否真的产出逐帧置信度",
                 )
+        covered = frame_cnt > 0
+        f0_all[covered] = f0_acc[covered] / frame_cnt[covered]
+        conf_all[covered] = conf_acc[covered]
 
         env = rms_envelope(dry, sr, hop_s)
 
