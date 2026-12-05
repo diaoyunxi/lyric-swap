@@ -103,9 +103,13 @@ backends:
     module: null                # 返回 {"f0_hz": array, "confidence": array}
     params: {}
   # TTS：建议零样本克隆类；逐句调用，不传音高参数
+  # 也可直接用 llama.cpp 的 llama-tts（Qwen3-TTS-12Hz-Base 等），示例模板见 README
+  # 「用 llama.cpp 当 TTS 后端」。权重路径由运行时环境变量提供，不要写进命令模板：
+  #   LLAMA_TTS_MODEL / LLAMA_TTS_MMPROJ / LLAMA_TTS_BIN / LLAMA_TTS_LANG
+  # 注意：命令模板里绝不能出现 {pitch} / {f0} / {key} / {melody} 等音高占位。
   tts:
     backend: command
-    command: null               # 可用 {text} {out_wav} {ref} {model_dir} {duration_hint_s} {char_json} {line_id}
+    command: null               # 可用 {text} {out_wav} {ref} {model_dir} {duration_hint_s} {char_json} {line_id} {attempt}
     module: null                # 返回 {"out_wav": path, "chars": [...]}（chars 可省略）
     params: {}
   # SVC：建议支持显式 f0 条件的变声模型

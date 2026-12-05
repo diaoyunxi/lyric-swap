@@ -300,3 +300,114 @@ def test_speech_thresholds_are_configurable(tmp_path):
     assert looks_default is False      # 纯稳定音不像说话
     assert looks_loose is True         # 放宽两个阈值后判定改变
     assert "Hz" in why
+
+
+# ---------------------------------------------------------------- llama.cpp / TTS 后端示范
+
+def _llama_wrapper():
+    """按路径加载 examples/ 下的示范 wrapper（它不是包，也不依赖任何权重）。"""
+    import importlib.util
+
+    p = Path(__file__).resolve().parents[1] / "examples" / "llama_cpp_tts.py"
+    spec = importlib.util.spec_from_file_location("llama_cpp_tts_example", p)
+    assert spec and spec.loader
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def _llama_env(**over):
+    env = {"LLAMA_TTS_BIN": "llama-tts",
+           "LLAMA_TTS_MODEL": "/w/model.gguf",
+           "LLAMA_TTS_MMPROJ": "/w/mmproj.gguf",
+           "LLAMA_TTS_LANG": "zh"}
+    env.update(over)
+    return env
+
+
+def _llama_inputs(**over):
+    inp = {"text": "你好 世界", "out_wav": "/w/line_2.wav", "ref": "/w/ref.wav",
+           "duration_hint_s": 0.9, "line_id": 2, "attempt": 1}
+    inp.update(over)
+    return inp
+
+
+def test_llama_tts_wrapper_builds_argv_without_pitch():
+    m = _llama_wrapper()
+    argv = m.build_argv(_llama_inputs(), _llama_env())
+    assert argv[0] == "llama-tts"
+    assert "你好 世界" in argv and "/w/ref.wav" in argv and "/w/line_2.wav" in argv
+    # 核心不变量：TTS 阶段不出现任何音高/旋律参数
+    joined = " ".join(str(t) for t in argv).lower()
+    for word in ("pitch", "f0", "melody", "midi", "key_shift", "tune"):
+        assert word not in joined
+
+
+def test_llama_tts_wrapper_converts_duration_hint_to_frames():
+    m = _llama_wrapper()
+    argv = m.build_argv(_llama_inputs(), _llama_env(LLAMA_TTS_MS_PER_FRAME="80"))
+    assert argv[-2:] == ["-n", "11"]          # 0.9s * 1000 / 80ms → 11 帧
+    assert "-n" not in m.build_argv(_llama_inputs(), _llama_env())  # 不提供换算系数就不传
+
+
+def test_llama_tts_wrapper_rejects_pitch_extra_args():
+    m = _llama_wrapper()
+    env = _llama_env(LLAMA_TTS_EXTRA_ARGS='["--pitch", "220"]')
+    with pytest.raises(ValueError) as exc:
+        m.build_argv(_llama_inputs(), env)
+    assert "P6" in str(exc.value) or "音高" in str(exc.value)
+    # 普通采样参数不受影响
+    argv = m.build_argv(_llama_inputs(), _llama_env(LLAMA_TTS_EXTRA_ARGS='["--temp","0.9"]'))
+    assert "--temp" in argv
+
+
+def test_llama_tts_wrapper_requires_both_weight_files():
+    m = _llama_wrapper()
+    for missing in ("LLAMA_TTS_MODEL", "LLAMA_TTS_MMPROJ"):
+        env = _llama_env()
+        env.pop(missing)
+        with pytest.raises(ValueError) as exc:
+            m.build_argv(_llama_inputs(), env)
+        assert missing in str(exc.value)
+
+
+def test_llama_tts_command_passes_hard_constraints(tmp_path):
+    """README 里的 wrapper 命令模板能通过启动校验：占位齐全、不含音高占位。"""
+    data = _base_cfg(tmp_path)
+    data["backends"]["tts"]["command"] = (
+        "python llama_cpp_tts.py --text={text} --out-wav={out_wav} --ref={ref} "
+        "--duration-hint-s={duration_hint_s} --line-id={line_id} "
+        "--attempt={attempt} --char-json={char_json}"
+    )
+    cfg = _load(tmp_path, data)
+    assert "{text}" in cfg.get("backends.tts.command")
+    # 反向：一旦有人把音高占位塞进 TTS 命令，validate 必须拒绝
+    data["backends"]["tts"]["command"] += " --f0 {f0}"
+    with pytest.raises(ConfigError) as exc:
+        _load(tmp_path, data)
+    assert "音高" in str(exc.value) or "TTS" in str(exc.value)
+
+
+def test_command_adapter_keeps_chinese_text_as_one_argv(tmp_path, monkeypatch):
+    """shlex.split 之后替换占位，中文含空格也必须保持单个 argv 元素。"""
+    import subprocess
+
+    from lyric_swap.adapters.command import CommandAdapter
+
+    data = _base_cfg(tmp_path)
+    data["backends"]["tts"]["command"] = "tts -p {text} --out {out_wav} --ref {ref}"
+    cfg = _load(tmp_path, data)
+    adapter = CommandAdapter(cfg, "tts", tmp_path)
+    seen = {}
+
+    class _Proc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    monkeypatch.setattr(subprocess, "run",
+                        lambda argv, **kw: (seen.setdefault("argv", argv), _Proc())[1])
+    out = tmp_path / "line.wav"
+    out.write_bytes(b"x")   # expected_outputs 留空，这里只为让 adapter 正常返回
+    adapter.run({"text": "你好 世界", "out_wav": str(out), "ref": str(tmp_path / "ref.wav")}, {})
+    assert "你好 世界" in seen["argv"]      # 没被拆成「你好」「世界」两个元素

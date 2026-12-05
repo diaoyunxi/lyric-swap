@@ -238,6 +238,78 @@ Python 后端可直接返回 `{"chars": [...]}`。时间相对传入音频，程
 - 参考音频疑似说话样本时只提示，不阻断。
 - 单句时长偏差超过 20% 会自动重合成一次，仍超则报错（可在 config 调整）。
 
+#### 用 llama.cpp / llama-tts 当 TTS 后端
+
+llama.cpp 通过 `libmtmd` 支持音频生成，`llama-tts` 能把文本直接写成 WAV，主线已支持
+Qwen3-TTS-12Hz-Base 一类的模型（含参考音色克隆）；`llama-server` 另有 `/tts` 与
+OpenAI 兼容的 `/v1/audio/speech`。**所以 TTS 这一格完全可以填 llama.cpp**——框架不挑
+实现，只检查 `out_wav` 是否真落盘、能否重采样到 44.1 kHz、时长偏差与字级时间戳。
+
+几个容易误会的点：
+
+- **「12Hz」是 codec 帧率，不是音频采样率**（每帧约 80ms 音频）。输出 WAV 常见为
+  24 kHz 单声道，框架 `load_audio(..., sr=44100)` 会自动重采样，不需要你先转格式。
+- Base 类模型的 GGUF 通常**要两个文件**（模型本体 + mmproj），缺一不可。可以把两者
+  列进 `input.weights` 让 `validate` 启动时检查存在。
+- 参考音色要接到 `--tts-speaker-file`（即框架的 `{ref}`），否则「换音色」就落空，
+  而且官方明确说明不提供参考音频会明显降低效果。
+- 它产的是**念白/朗读**，正好是 P4 需要的干声；P5 之后仍是念白，歌唱性靠 P6 注入
+  原曲 f0。TTS 自带的语气韵律必须被 P6 的 `auto_f0=False` 覆盖掉。
+
+**接法 A：零 wrapper，直接填命令模板**（权重路径仍由你自己提供，这里不写死）：
+
+```yaml
+backends:
+  tts:
+    backend: command
+    command: "llama-tts -m {model_dir}/model.gguf -mm {model_dir}/mmproj.gguf -p {text} --tts-lang zh --tts-speaker-file {ref} --output {out_wav}"
+```
+
+`{text}` 由 `shlex.split` 后替换成**单个 argv 元素**，中文带空格也不会被拆开。
+
+**接法 B：用 `examples/llama_cpp_tts.py` 薄 wrapper**，多两件事：把
+`{duration_hint_s}` 换算成生成帧数上限、把上游 stderr 与产物检查做干净：
+
+```yaml
+backends:
+  tts:
+    backend: command
+    command: "python <wrapper脚本绝对路径>/llama_cpp_tts.py --text={text} --out-wav={out_wav} --ref={ref} --duration-hint-s={duration_hint_s} --line-id={line_id} --attempt={attempt} --char-json={char_json}"
+```
+
+```bash
+export LLAMA_TTS_BIN=llama-tts
+export LLAMA_TTS_MODEL=<模型本体.gguf 的绝对路径>
+export LLAMA_TTS_MMPROJ=<mmproj.gguf 的绝对路径>
+export LLAMA_TTS_LANG=zh
+export LLAMA_TTS_MS_PER_FRAME=80      # 可选：每帧毫秒数，按你本地模型核对，文档说明该值随模型变化
+export LLAMA_TTS_EXTRA_ARGS='["--temp","0.9"]'   # 可选：按本地版本补采样/推理参数
+lyric-swap --config my.yaml validate && lyric-swap --config my.yaml p4
+```
+
+wrapper 的**参数名可用 `LLAMA_TTS_ARG_*` 覆盖**（如 `LLAMA_TTS_ARG_OUTPUT`），因为
+llama.cpp 各版本增删过 TTS 选项，这里不把任何 CLI 签名写死；用 `llama-tts --help`
+核对后填即可。若你的构建走 `llama-server` 的 HTTP 端点，改 wrapper 里的 `_run()`
+即可，输入输出契约不变。
+
+**契约核对（都会被框架检查）**：
+
+| 项 | llama-tts 这边怎么满足 |
+| --- | --- |
+| 不传音高 | 命令模板不能出现 `{pitch}/{f0}/{key}/{melody}`；wrapper 也会拒绝 `EXTRA_ARGS` 里的音高参数 |
+| 逐句调用 | P4 本来逐句调，长文本不会跑飞 |
+| 纯干声 | 输出单声道语音 WAV；不要在 `backends.tts.params` 里开 `reverb/bgm` |
+| 字级时间戳 | llama-tts 不返回时**不写 `char_json`**，框架自动回退到 align adapter 再对一次（可配 `builtin` 或 whisper.cpp） |
+| 时长偏差 | `-n` 只是帧数上限、不是精确控时；偏差 >20% 会重合成一次，仍超则报错。可放宽 `params.p4.duration_tolerance`，但 P5 伸缩比仍锁在 0.8–1.25 |
+
+**已知坑**：说话音色 ≠ 歌唱音色，参考音频若本身是说话样本，P4 会 warning 但不阻断；
+部分早期构建存在重复朗读的 bug，建议用较新的 llama.cpp 构建。
+
+**其余四格仍不能靠 llama.cpp**：`separate` / `align` / `f0` / `svc` 需要分离、强制对齐、
+逐帧 f0 与「接受外部 f0 曲线」的歌声转换能力。同门的 whisper.cpp 若能给出**字级**
+时间戳可包一层当 `align`；llama.cpp 的音乐生成模型不是 SVC，不接外部 f0 曲线，P6 会
+按契约拒绝并提示改用歌词编辑模型，不会伪装成功。
+
 ### SVC（svc）
 
 命令行可用：`{src}` `{dst}` `{ref}` `{model_dir}` `{f0}` `{mix_ratio}` `{chunk_index}`。
