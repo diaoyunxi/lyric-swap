@@ -7,7 +7,8 @@ from pathlib import Path
 
 from .config import Config
 from .runtime import Context
-from .utils.log import LyricSwapError, get_logger
+from .utils.log import LyricSwapError, get_logger, log_event, set_event_log_dir
+from .utils.reuse import validate_stage_artifacts
 from .utils.schema import read_json, write_json
 
 STAGES = [("p1", "p1_separate"), ("p2", "p2_slots"), ("p3", "p3_lyrics"),
@@ -22,6 +23,30 @@ NEXT_STEP = {
     "p6": "SVC 失败：确认已关闭自动 f0 预测、key=0，且 adapter 真正实现了外部 f0 注入",
     "p7": "混音失败：检查两条人声长度、伴奏响度与句边界参数",
 }
+
+# 现象 -> 可执行的替代建议（写进代码，不只写在文档里）
+FALLBACK_RULES: list[tuple[tuple[str, ...], str]] = [
+    (("八度", "octave", "f0_suspect", "倍频"), "f0 八度乱跳：重提 vocals_dry.wav 或人工修 slots.json 后重跑 p2。"),
+    (("念白", "和声对不上", "auto_f0", "自动 f0", "key_shift"),
+     "检查 P6 自动 f0 预测是否未关闭：SVC 胶水必须读 auto_f0=False / key_shift=0，否则 TTS 语气 f0 会覆盖原旋律。"),
+    (("咬字糊", "mix_ratio", "feature_retrieval_mix", "混合比例"),
+     "咬字糊：降低 params.p6.mix_ratio（建议 0~0.3 起步）或换 SVC backend。"),
+    (("金属声", "伸缩比", "stretch"), "金属声：缩小 P5 伸缩比，或让 P4 按 duration_hint_s 重合成。"),
+    (("字数不等", "跨语言", "整首全改", "音节", "不支持的字符"),
+     "不要硬对齐：改用「原唱片段 + 新词 + 参考音色」的歌词编辑模型一次完成，免手动对齐。"),
+    (("削波", "等长", "长度不一致"), "检查 P7 vocal_gain / true_peak，并确认所有中间产物都是 44.1 kHz 等长。"),
+]
+
+
+def enrich_error(stage: str, exc: LyricSwapError) -> LyricSwapError:
+    """按异常文本追加现象对应的回退建议，并保留原有 hint。"""
+    text = str(exc)
+    hints = [h for keys, h in FALLBACK_RULES if any(k in text for k in keys)]
+    hints.append(NEXT_STEP.get(stage, "检查该阶段输入与 config"))
+    parts = [exc.hint] if exc.hint else []
+    parts.extend(hints)
+    exc.hint = " ".join(dict.fromkeys(p for p in parts if p))
+    return exc
 
 
 def run_one(cfg: Config, name: str, skip: bool = False, force: bool = False) -> dict:
@@ -47,6 +72,7 @@ def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
         skip: bool = False, force: bool = False) -> dict:
     work = cfg.work_dir
     work.mkdir(parents=True, exist_ok=True)
+    set_event_log_dir(work)
     state = _load_state(work)
     names = [n for n, _ in STAGES] if all_stages else [stage] if stage else []
     if not names:
@@ -54,14 +80,25 @@ def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
     results = {}
     for name in names:
         t0 = time.perf_counter()
+        effective_skip = bool(skip and not force)
+        reuse_problems: list[str] = []
+        if effective_skip:
+            reuse_problems = validate_stage_artifacts(name, work, cfg)
+            if reuse_problems:
+                get_logger(name).warning("--skip 复用校验未通过，改为重跑该阶段：%s", "; ".join(reuse_problems[:3]))
+                log_event(name, "warn", event="reuse_rejected", problems=reuse_problems[:5])
+                effective_skip = False
         try:
-            res = run_one(cfg, name, skip=skip, force=force)
+            res = run_one(cfg, name, skip=effective_skip, force=force)
         except LyricSwapError as exc:
+            exc = enrich_error(name, exc)
             state["stages"][name] = {
                 "status": "failed", "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "error": str(exc), "elapsed_s": round(time.perf_counter() - t0, 3),
+                "error": str(exc), "hint": exc.hint or "",
+                "elapsed_s": round(time.perf_counter() - t0, 3),
             }
             write_json(work / "state.json", state)
+            log_event(name, "error", event="stage_failed", error=str(exc), hint=exc.hint or "")
             if exc.hint:
                 print(f"提示：{exc.hint}")
             print(f"下一步：{NEXT_STEP.get(name, '检查该阶段输入与 config')}")
@@ -69,7 +106,10 @@ def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
         state["stages"][name] = {
             "status": "done", "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "elapsed_s": round(time.perf_counter() - t0, 3), "result": res,
+            "reuse_validated": bool(skip and not reuse_problems),
         }
         write_json(work / "state.json", state)
+        log_event(name, "done", event="stage_done", skipped=bool(res.get("skipped")),
+                  elapsed_s=state["stages"][name]["elapsed_s"])
         results[name] = res
     return results

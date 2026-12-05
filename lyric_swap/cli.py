@@ -8,7 +8,7 @@ import sys
 from . import __version__
 from .config import ConfigError, config_summary, load_config
 from .pipeline import STAGES, run
-from .utils.log import AdapterError, LyricSwapError, setup_logging
+from .utils.log import AdapterError, LyricSwapError, set_event_log_dir, setup_logging
 
 STAGE_HELP = {
     "p1": "分离人声/伴奏并生成 vocals_dry",
@@ -41,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="YAML 配置文件路径（也可用环境变量 LYRIC_SWAP_CONFIG）")
     parser.add_argument("--version", action="version", version=f"lyric-swap {__version__}")
     parser.add_argument("--all", action="store_true", dest="run_all", help="运行全部阶段")
-    parser.add_argument("--skip", action="store_true", help="复用已有产物")
+    parser.add_argument("--skip", action="store_true", help="复用已有产物（内容校验通过后）")
     parser.add_argument("--force", action="store_true", help="覆盖已有产物")
     parser.add_argument("--log-level", default=None, help="DEBUG/INFO/WARNING/ERROR")
     parser.add_argument("--song", default=None)
@@ -54,13 +54,14 @@ def build_parser() -> argparse.ArgumentParser:
                         help="覆盖任意配置键，可重复")
 
     sub = parser.add_subparsers(dest="stage", metavar="<stage>")
-    for name, module in STAGES:
+    for name, _module in STAGES:
         p = sub.add_parser(name, help=STAGE_HELP.get(name, ""))
-        p.add_argument("--skip", action="store_true")
-        p.add_argument("--force", action="store_true")
+        # SUPPRESS：子命令未显式给出时不要覆盖主解析器的全局 --skip/--force
+        p.add_argument("--skip", action="store_true", default=argparse.SUPPRESS)
+        p.add_argument("--force", action="store_true", default=argparse.SUPPRESS)
     p_all = sub.add_parser("all", help=STAGE_HELP["all"])
-    p_all.add_argument("--skip", action="store_true")
-    p_all.add_argument("--force", action="store_true")
+    p_all.add_argument("--skip", action="store_true", default=argparse.SUPPRESS)
+    p_all.add_argument("--force", action="store_true", default=argparse.SUPPRESS)
     sub.add_parser("validate", help=STAGE_HELP["validate"])
     return parser
 
@@ -99,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
         return exc.code
 
     setup_logging(args.log_level or str(cfg.get("log_level", "INFO")))
+    set_event_log_dir(cfg.work_dir)
     print(config_summary(cfg))
 
     stage = args.stage
@@ -109,13 +111,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if stage == "validate":
-        print("配置校验通过")
+        print("配置校验通过（含核心不变量与依赖/权重检查）")
         return 0
 
     all_stages = stage == "all"
     try:
         results = run(cfg, stage=None if all_stages else stage, all_stages=all_stages,
-                      skip=args.skip, force=args.force)
+                      skip=bool(getattr(args, "skip", False)),
+                      force=bool(getattr(args, "force", False)))
     except AdapterError as exc:
         if exc.stderr:
             print(exc.stderr, file=sys.stderr)
