@@ -1,0 +1,191 @@
+"""启动期硬约束：依赖、权重、核心不变量、TTS 音高禁令、SVC 外部 f0 契约。
+
+原来的 validate_config 只查「键/类型/路径」。这里补的是会直接破坏核心不变量、
+或者要等到 P2/P6 才炸的配置；在 `lyric-swap validate` 和每次运行前一次性报清。
+"""
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from typing import Any
+
+FORBIDDEN_TTS_KEYS = ("pitch", "f0", "f0_hz", "key", "key_shift", "melody", "note", "midi", "tune")
+
+REQUIRED_PLACEHOLDER: dict[str, tuple[str, ...]] = {
+    "separate": ("{src}",),
+    "dereverb": ("{src}",),
+    "reverb": ("{src}",),
+    "align": ("{audio}",),
+    "f0": ("{audio}",),
+    "tts": ("{out_wav}",),
+    "svc": ("{src}", "{dst}"),
+}
+
+WEIGHT_HINTS = ("weight", "checkpoint", "ckpt", "model", "encoder", "decoder")
+WEIGHT_SUFFIXES = (".pt", ".pth", ".ckpt", ".onnx", ".bin", ".safetensors", ".model", ".npz")
+
+
+def _looks_like_path(value: str) -> bool:
+    return Path(value).suffix.lower() in WEIGHT_SUFFIXES or "/" in value or "\\" in value
+
+
+def _check_dependencies(problems: list[str]) -> None:
+    for mod, why in (
+        ("numpy", "数组与 DSP"),
+        ("scipy", "重采样与滤波"),
+        ("yaml", "配置解析"),
+        ("soundfile", "WAV/FLAC 读写"),
+    ):
+        if importlib.util.find_spec(mod) is None:
+            problems.append(
+                f"缺依赖：{mod}（用于{why}）未安装；应以 pip install -r requirements.txt 提供，"
+                "不要等到某个阶段 import 失败才发现"
+            )
+
+
+def _check_weights(data: dict, flat: dict, base_dir: Path, problems: list[str]) -> None:
+    raw = (data.get("input") or {}).get("weights") or []
+    if isinstance(raw, str):
+        raw = [x for x in raw.replace(",", ":").split(":") if x]
+    if not isinstance(raw, list):
+        problems.append("键类型错误：input.weights 必须是字符串路径数组；应以 list[str] 提供")
+        return
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            problems.append("键类型错误：input.weights 元素必须是非空路径字符串；应以 list[str] 提供")
+            continue
+        p = Path(item)
+        if not p.is_absolute():
+            p = base_dir / p
+        if not p.exists():
+            problems.append(
+                f"缺权重：input.weights 中 {item} 不存在（解析为 {p}）；"
+                "应以 config.input.weights / --set input.weights=[...] 提供实际权重文件路径"
+            )
+    # backend params 里常见的权重路径键也一并校验，避免「命令跑起来才说找不到 ckpt」
+    for key, value in flat.items():
+        if not key.startswith("backends.") or ".params." not in key or not isinstance(value, str):
+            continue
+        leaf = key.rsplit(".", 1)[-1].lower()
+        if any(h in leaf for h in WEIGHT_HINTS) and _looks_like_path(value):
+            p = Path(value)
+            if not p.is_absolute():
+                p = base_dir / p
+            if not p.exists():
+                problems.append(
+                    f"缺权重：{key} = {value} 不存在（解析为 {p}）；"
+                    "应以实际权重文件路径提供，或留空让命令内部管理"
+                )
+
+
+def _num(resolved: dict, key: str, default: float) -> float:
+    v = resolved.get(key, default)
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _check_invariants(resolved: dict, flat: dict, problems: list[str]) -> None:
+    checks = (
+        ("params.f0.hop_s", 0.01, "f0 帧间隔固定 10ms/帧（100fps），不能改"),
+        ("params.p2.chunk_s", 30.0, "长曲切片固定 30s"),
+        ("params.p2.overlap_s", 2.0, "切片重叠固定 2s"),
+    )
+    for key, want, why in checks:
+        got = _num(resolved, key, want)
+        if abs(got - want) > 1e-9:
+            problems.append(f"核心不变量违反：{key} 必须 {want}，当前 {got}；{why}。应以 config/{key} 改回")
+
+    smin = _num(resolved, "params.p5.stretch_min", 0.8)
+    smax = _num(resolved, "params.p5.stretch_max", 1.25)
+    if smin < 0.8 - 1e-9 or smax > 1.25 + 1e-9 or smin >= smax:
+        problems.append(
+            f"取值范围错误：params.p5.stretch_min/max 必须落在 0.8–1.25 且 min < max，当前 [{smin}, {smax}]；"
+            "超出会拉出金属声，应改词或重新分配槽位，不要放宽阈值"
+        )
+    ranges = (
+        ("params.p5.crossfade_ms", 5.0, 10.0, "切字交叉淡化 5–10ms"),
+        ("params.p7.fade_ms", 10.0, 30.0, "句边界淡化 10–30ms"),
+        ("params.p7.boundary_shift_ms", -50.0, 50.0, "边界微调 ±50ms"),
+        ("params.p6.mix_ratio", 0.0, 1.0, "SVC 特征混合比例 0–1"),
+        ("params.p7.reverb_wet", 0.0, 1.0, "混响湿度 0–1"),
+        ("params.p2.preview_gain", 0.0, 1.0, "预览增益 0–1"),
+    )
+    for key, lo, hi, why in ranges:
+        v = _num(resolved, key, (lo + hi) / 2.0)
+        if not (lo - 1e-9 <= v <= hi + 1e-9):
+            problems.append(f"取值范围错误：{key}={v} 不在 [{lo}, {hi}]（{why}）；应以 config/{key} 提供合法值")
+
+
+def _check_tts(resolved: dict, flat: dict, problems: list[str]) -> None:
+    cmd = str(resolved.get("backends.tts.command", "") or "").lower()
+    for token in FORBIDDEN_TTS_KEYS:
+        if "{" + token + "}" in cmd:
+            problems.append(
+                f"核心不变量违反：backends.tts.command 含音高/旋律占位 {{{token}}}；"
+                "TTS 只产新词干声，原曲 f0 必须在 P6/SVC 注入，请删除该占位"
+            )
+    for key, value in flat.items():
+        if not key.startswith("backends.tts.params."):
+            continue
+        leaf = key.rsplit(".", 1)[-1].lower()
+        if any(t in leaf for t in FORBIDDEN_TTS_KEYS):
+            problems.append(
+                f"核心不变量违反：{key} 是音高/旋律参数；TTS 阶段不得设置 pitch/f0/key/melody，请删除该键"
+            )
+        if leaf in ("reverb", "bgm") and str(value).lower() in ("1", "true", "yes", "on"):
+            problems.append(f"核心不变量违反：{key} 必须为 false；P4 只输出纯干声，不能带混响/BGM")
+
+
+def _check_svc(resolved: dict, flat: dict, problems: list[str]) -> None:
+    backend = str(resolved.get("backends.svc.backend", "") or "")
+    declared = bool(resolved.get("backends.svc.supports_external_f0", False))
+    cmd = str(resolved.get("backends.svc.command", "") or "")
+    if backend == "command" and declared and "{f0}" not in cmd:
+        problems.append(
+            "外部 f0 契约不完整：backends.svc.supports_external_f0=true 但 command 未含 {f0}；"
+            "应把外部 f0 曲线文件传给推理入口，否则 P6 会拒绝伪装成功"
+        )
+    for key, value in flat.items():
+        leaf = key.rsplit(".", 1)[-1].lower()
+        if key.startswith("backends.svc.params.") or key.startswith("params.p6."):
+            if leaf == "auto_f0" and str(value).lower() in ("1", "true", "yes", "on"):
+                problems.append(
+                    f"核心不变量违反：{key} 必须为 false；自动 f0 预测会让 TTS 语气覆盖原旋律"
+                )
+            if leaf == "key_shift" and str(value) not in ("0", "0.0", ""):
+                problems.append(
+                    f"核心不变量违反：{key} 必须为 0；整体变调不能替代 P6 外部 f0 注入"
+                )
+
+
+def _check_command_placeholders(resolved: dict, problems: list[str]) -> None:
+    for kind, needed in REQUIRED_PLACEHOLDER.items():
+        if str(resolved.get(f"backends.{kind}.backend", "") or "") != "command":
+            continue
+        cmd = str(resolved.get(f"backends.{kind}.command", "") or "")
+        if not cmd:
+            continue  # 空命令已由 validate_config 报「必填」
+        for ph in needed:
+            if ph not in cmd:
+                problems.append(
+                    f"命令模板缺占位：backends.{kind}.command 未包含 {ph}；"
+                    f"应以 {_hint(kind)} 补齐具名占位，否则上游拿不到输入/输出路径"
+                )
+
+
+def _hint(kind: str) -> str:
+    return f"config.backends.{kind}.command / --set backends.{kind}.command=<含占位的命令>"
+
+
+def validate_hard_constraints(data: dict, resolved: dict, flat: dict, base_dir: Path) -> list[str]:
+    """返回问题列表；由 config.validate_config 汇总后一次性抛 ConfigError。"""
+    problems: list[str] = []
+    _check_dependencies(problems)
+    _check_weights(data, flat, base_dir, problems)
+    _check_invariants(resolved, flat, problems)
+    _check_tts(resolved, flat, problems)
+    _check_svc(resolved, flat, problems)
+    _check_command_placeholders(resolved, problems)
+    return problems

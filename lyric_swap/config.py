@@ -18,6 +18,7 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
     "input.new_lyrics": ("path", True, None, "新歌词文本路径（str，必填；格式 `<句id>|<新词>`）"),
     "input.reference_voice": ("path", True, None, "参考音色音频路径（str，必填；5~30s 干声最佳）"),
     "input.model_dir": ("path", False, None, "模型权重根目录（str，可选；填了就必须是已存在目录）"),
+    "input.weights": ("list", False, [], "需校验存在的权重文件列表（list[str]，可选；填了路径就必须存在）"),
     "work_dir": ("str", False, "work", "运行产物目录（str，默认 work；相对路径按配置文件所在目录解析）"),
     "sr": ("int", False, 44100, "采样率（int，必须 44100）"),
     "log_level": ("str", False, "INFO", "日志级别（str：DEBUG/INFO/WARNING/ERROR）"),
@@ -183,6 +184,13 @@ def _coerce(key: str, value: Any, typ: str, problems: list[str]) -> Any:
                 problems.append(f"{key} 应为映射（dict），实际 {type(value).__name__}")
                 return None
             return value
+        if typ == "list":
+            if isinstance(value, list):
+                return list(value)
+            if isinstance(value, str):
+                return [x.strip() for x in value.replace(",", ":").split(":") if x.strip()]
+            problems.append(f"{key} 应为数组（list[str]），实际 {type(value).__name__}")
+            return None
         if typ == "path":
             if not isinstance(value, str):
                 problems.append(f"{key} 应为路径字符串，实际 {type(value).__name__}")
@@ -343,6 +351,10 @@ def validate_config(data: dict, base_dir: Path, check_paths: bool = True) -> tup
     for key, val in resolved.items():
         _flatten_into(nested, key, val)
 
+    # 启动期硬约束：依赖、权重文件、核心不变量、TTS 音高禁令、SVC 外部 f0 契约
+    from .config_constraints import validate_hard_constraints
+
+    problems.extend(validate_hard_constraints(data, resolved, flat, base_dir))
     if problems:
         raise ConfigError(problems)
     return nested, []

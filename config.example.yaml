@@ -11,6 +11,8 @@ input:
   new_lyrics: null              # str，必填：新歌词文本，格式 `<句id>|<新词>`，未列出的句子保持原唱
   reference_voice: null         # str，必填：参考音色音频（5~30s 干声最佳；说话样本会告警但继续）
   model_dir: null               # str，可选：模型权重根目录；填了就必须存在
+  weights: []                   # list[str]，可选：需校验存在的权重文件；填了路径不存在则启动时报错
+                                # 例：weights: ["ckpt/separate.pt", "ckpt/svc.pth"]（相对本配置文件解析）
 
 work_dir: work                  # str，默认 work：中间产物目录
 sr: 44100                      # int，必须 44100
