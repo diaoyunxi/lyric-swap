@@ -29,6 +29,9 @@ REQUIRED_FIELDS = {
     "f0_suspect": bool,
 }
 
+# P3 只允许替换 char/pinyin，其余字段必须逐条原样保留
+PRESERVED_FIELDS = ("idx", "line", "start", "end", "f0_hz", "vuv", "energy", "editable", "f0_suspect")
+
 
 class SlotFormatError(LyricSwapError):
     pass
@@ -111,25 +114,36 @@ def validate_slots(slots: Any, source: str = "slots.json", strict_frames: bool =
 
 
 def validate_new_slots(original: list[dict], new: list[dict], source: str = "slots_new.json") -> list[dict]:
+    """P3 只允许改 char/pinyin；时间、f0、vuv、能量与所有标记必须原样保留。"""
     validate_slots(new, source=source)
+    validate_slots(original, source="slots.json")
     if len(original) != len(new):
         raise SlotFormatError(
             f"{source} 条数 {len(new)} 与原槽位 {len(original)} 不一致",
             hint="P3 只应替换 char/pinyin，不得增删槽位",
         )
-    float_keys = ("start", "end", "energy")
     for a, b in zip(original, new):
-        for k in float_keys:
-            if abs(float(a[k]) - float(b[k])) > 1e-6:
+        for k in PRESERVED_FIELDS:
+            av, bv = a.get(k), b.get(k)
+            if k in ("start", "end", "energy"):
+                if not isinstance(bv, (int, float)) or abs(float(av) - float(bv)) > 1e-6:
+                    raise SlotFormatError(
+                        f"{source} idx={a['idx']} 的 {k} 被改动：{av} -> {bv}",
+                        hint="新词适配阶段必须保留原曲时间与能量",
+                    )
+            elif k in ("f0_hz", "vuv"):
+                if list(av) != list(bv):
+                    raise SlotFormatError(
+                        f"{source} idx={a['idx']} 的 {k} 被改动，旋律/VUV 必须完全复用原曲",
+                        hint="检查 P3 是否误改了 f0 字段",
+                    )
+            elif av != bv:
                 raise SlotFormatError(
-                    f"{source} idx={b['idx']} 的 {k} 被改动：{a[k]} -> {b[k]}",
-                    hint="新词适配阶段必须保留原曲时间与能量",
+                    f"{source} idx={a['idx']} 的 {k} 被改动：{av!r} -> {bv!r}",
+                    hint="idx/line/editable/f0_suspect 属于原曲元数据，不允许在 P3 改写",
                 )
-        if len(a["f0_hz"]) != len(b["f0_hz"]) or list(a["f0_hz"]) != list(b["f0_hz"]):
-            raise SlotFormatError(f"{source} idx={b['idx']} 的 f0_hz 被改动，旋律必须完全复用原曲",
-                                  hint="检查 P3 是否误改了 f0 字段")
-        if list(a["vuv"]) != list(b["vuv"]):
-            raise SlotFormatError(f"{source} idx={b['idx']} 的 vuv 被改动")
+        if not isinstance(b.get("char"), str) or not isinstance(b.get("pinyin"), str):
+            raise SlotFormatError(f"{source} idx={a['idx']} 只允许把 char/pinyin 替换为字符串")
     return new
 
 
@@ -140,6 +154,59 @@ def assert_slot_count(line_id: int | str, n_slots: int, n_syllables: int, text: 
             + (f"（新词：{text}）" if text else ""),
             hint="改词必须保持每句字数相等；如需整句重写或跨语言，请改用歌词编辑模型，不要硬对齐",
         )
+
+
+def validate_review(data: Any, source: str = "review.json") -> list[dict]:
+    """review.json 结构校验：数组 + 每条 object + 必须有 type / message。"""
+    if not isinstance(data, list):
+        raise SlotFormatError(f"{source} 顶层必须是数组，实际 {type(data).__name__}")
+    problems: list[str] = []
+    for i, r in enumerate(data):
+        if not isinstance(r, dict):
+            problems.append(f"{source}[{i}] 必须是对象")
+            continue
+        for key in ("type", "message"):
+            if key not in r:
+                problems.append(f"{source}[{i}] 缺字段 {key}（应写 string）")
+            elif not isinstance(r[key], str):
+                problems.append(f"{source}[{i}].{key} 必须是字符串")
+        if "idx" in r and r["idx"] is not None and not isinstance(r["idx"], int):
+            problems.append(f"{source}[{i}].idx 必须是整数或 null")
+    if problems:
+        raise SlotFormatError(f"{source} 校验失败：" + "; ".join(problems[:10]),
+                              hint="删除 review.json 后重跑 P2，或按上面的字段补齐")
+    return data
+
+
+class ReviewBook:
+    """跨阶段累积人工抽查项，按 (idx, type) 去重，避免重复追加导致膨胀。"""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.items: list[dict] = []
+        if self.path.exists():
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                self.items = validate_review(loaded, source=self.path.name)
+            except (json.JSONDecodeError, SlotFormatError):
+                self.items = []
+
+    def _key(self, item: dict) -> tuple[Any, Any]:
+        return (item.get("idx"), item.get("type"))
+
+    def add(self, item: dict) -> bool:
+        if not isinstance(item, dict):
+            return False
+        if self._key(item) in {self._key(x) for x in self.items}:
+            return False
+        self.items.append(item)
+        return True
+
+    def extend(self, items: list[dict]) -> int:
+        return sum(1 for x in items if self.add(x))
+
+    def save(self) -> None:
+        write_json(self.path, self.items)
 
 
 def read_json(path: str | Path) -> Any:
@@ -166,16 +233,10 @@ def write_json(path: str | Path, data: Any) -> None:
 
 
 def append_review(work_dir: str | Path, entries: list[dict]) -> None:
-    path = Path(work_dir) / "review.json"
-    existing = []
-    if path.exists():
-        try:
-            existing = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(existing, list):
-                existing = []
-        except json.JSONDecodeError:
-            existing = []
-    write_json(path, existing + entries)
+    """追加 review 项并去重；保持原有调用签名。"""
+    book = ReviewBook(Path(work_dir) / "review.json")
+    book.extend(entries)
+    book.save()
 
 
 def slots_to_arrays(slots: list[dict]) -> dict[str, np.ndarray]:
@@ -189,4 +250,27 @@ def group_by_line(slots: list[dict]) -> dict[int, list[dict]]:
     out: dict[int, list[dict]] = {}
     for s in slots:
         out.setdefault(int(s["line"]), []).append(s)
+    for line in out:
+        out[line].sort(key=lambda x: (float(x["start"]), int(x["idx"])))
     return dict(sorted(out.items()))
+
+
+def line_intervals(slots: list[dict], lines: Any = None) -> dict[int, tuple[float, float]]:
+    """按句 id 给出名义绝对秒区间，用于 P7 局部替换的边界钳制。"""
+    wanted = set(int(x) for x in lines) if lines is not None else None
+    groups = group_by_line(slots)
+    return {
+        line: (min(float(s["start"]) for s in group), max(float(s["end"]) for s in group))
+        for line, group in groups.items()
+        if wanted is None or line in wanted
+    }
+
+
+def detect_changed_lines(original: list[dict], new: list[dict]) -> list[int]:
+    """char / pinyin 任一不同的槽位所属句子即为改过句子。"""
+    validate_new_slots(original, new)
+    changed: set[int] = set()
+    for a, b in zip(original, new):
+        if a["char"] != b["char"] or a["pinyin"] != b["pinyin"]:
+            changed.add(int(a["line"]))
+    return sorted(changed)
