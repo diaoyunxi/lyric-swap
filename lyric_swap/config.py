@@ -19,6 +19,8 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
     "input.reference_voice": ("path", True, None, "参考音色音频路径（str，必填；5~30s 干声最佳）"),
     "input.model_dir": ("path", False, None, "模型权重根目录（str，可选；填了就必须是已存在目录）"),
     "input.weights": ("list", False, [], "需校验存在的权重文件列表（list[str]，可选；填了路径就必须存在）"),
+    "input.instrumental": ("path", False, None, "伴奏音频路径（str，可选；歌词编辑旁路 mode=vocals 用；不填则复用 work/instrumental.wav）"),
+    "input.vocals": ("path", False, None, "原唱人声路径（str，可选；歌词编辑旁路做 A/B / 局部替换用；不填则复用 work/vocals.wav）"),
     "work_dir": ("str", False, "work", "运行产物目录（str，默认 work；相对路径按配置文件所在目录解析）"),
     "sr": ("int", False, 44100, "采样率（int，必须 44100）"),
     "log_level": ("str", False, "INFO", "日志级别（str：DEBUG/INFO/WARNING/ERROR）"),
@@ -71,6 +73,13 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
     "params.tui.player_timeout_s": ("float", False, 30.0, "TUI 试听播放器超时秒（float，1~300）"),
     "params.tui.auto_in_all": ("bool", False, False, "all 是否自动插入交互式 TUI（bool，默认 false；无人值守会报错，建议用 --tui 显式开启）"),
 
+    # 歌词编辑旁路：跨语言 / 整首全改 / 字数不等。不走 P2~P6，不注入原曲 f0。
+    "params.lyric_edit.mode": ("str", False, "vocals", "旁路输出模式（str：vocals=模型只出人声由本工具混音并保护伴奏；full_mix=模型直接出成品）"),
+    "params.lyric_edit.language": ("str", False, "", "目标语言提示（str，原样透传给上游，不解析；留空由模型判断）"),
+    "params.lyric_edit.whole_song": ("bool", False, False, "是否整首全改（bool；true 时忽略上游 segments，整条人声都用模型输出）"),
+    "params.lyric_edit.segments_json": ("str", False, "lyric_edit_segments.json", "上游可选写出的句级区间文件名（str，纯文件名；绝对秒）"),
+    "params.lyric_edit.max_length_diff_s": ("float", False, 0.5, "模型输出与参考音频的最大允许时长偏差秒（float，超过报错，不静默截断）"),
+
     "params.p7.vocal_gain": ("float", False, 1.2, "人声增益（float）"),
     "params.p7.lufs": ("float", False, -16.0, "伴奏目标响度 LUFS（float）"),
     "params.p7.true_peak": ("float", False, -1.5, "真峰值上限 dBTP（float）"),
@@ -83,7 +92,8 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
     "params.p7.ab_segment_s": ("float", False, 2.0, "A/B 文件每段时长秒（float）"),
 }
 
-BACKEND_KINDS = ("separate", "dereverb", "reverb", "align", "f0", "tts", "svc")
+BACKEND_KINDS = ("separate", "dereverb", "reverb", "align", "f0", "tts", "svc", "lyric_edit")
+# 歌词编辑是独立旁路，不属于 P1~P7 必填五类；不填不影响原有流水线。
 REQUIRED_BACKENDS = ("separate", "align", "f0", "tts", "svc")
 BUILTIN_ALLOWED = ("align", "f0")
 
@@ -270,7 +280,9 @@ def _apply_overrides(data: dict, overrides: dict[str, Any]) -> None:
             _flatten_into(data, key, value)
 
 
-def validate_config(data: dict, base_dir: Path, check_paths: bool = True) -> tuple[dict, list[str]]:
+def validate_config(data: dict, base_dir: Path, check_paths: bool = True,
+                    required_backends: tuple[str, ...] | None = None) -> tuple[dict, list[str]]:
+    """required_backends=None 表示主链路五类；旁路入口可只要求 lyric_edit。"""
     problems: list[str] = []
     flat: dict[str, Any] = {}
 
@@ -284,8 +296,11 @@ def validate_config(data: dict, base_dir: Path, check_paths: bool = True) -> tup
     walk("", data)
 
     resolved: dict[str, Any] = {}
-    # 先按 SPEC 校验已知键
+    # 先按 SPEC 校验已知键。backends.*.backend 的 required 在 SPEC 里是静态的，
+    # 旁路入口要用传入的 required_backends 覆盖，否则会要求一堆用不到的后端。
     for key, (typ, required, default, desc) in SPEC.items():
+        if required_backends is not None and key.startswith("backends.") and key.endswith(".backend"):
+            required = key.split(".")[1] in required_backends
         if key in flat:
             if flat[key] is None:
                 if not required:
@@ -301,14 +316,21 @@ def validate_config(data: dict, base_dir: Path, check_paths: bool = True) -> tup
         elif required:
             problems.append(f"缺少必填项 {key}（{desc}）")
 
-    # 未知键只警告
+    # backends.<kind>.params.* 是透传给上游的任意键（如自定义 segments），
+    # 不在 SPEC 里也合法；要保留到 resolved 才会进 nested / Config.data。
+    def _is_passthrough(key: str) -> bool:
+        return key.startswith("backends.") and ".params." in key
+
     for key in flat:
-        if key not in SPEC:
+        if key not in SPEC and not _is_passthrough(key):
             logger.warning("未知配置键 %s，将被忽略", key)
+        if _is_passthrough(key):
+            resolved[key] = flat[key]
 
     # 路径校验
     if check_paths:
-        for key in ("input.song", "input.lyrics", "input.new_lyrics", "input.reference_voice"):
+        for key in ("input.song", "input.lyrics", "input.new_lyrics", "input.reference_voice",
+                    "input.instrumental", "input.vocals"):
             if key not in resolved:
                 continue
             p = Path(resolved[key])
@@ -331,10 +353,11 @@ def validate_config(data: dict, base_dir: Path, check_paths: bool = True) -> tup
         problems.append(f"sr 必须为 44100（当前 {resolved.get('sr')}）；全曲统一 44.1 kHz 是硬约束")
 
     # 后端校验
+    required = REQUIRED_BACKENDS if required_backends is None else required_backends
     for kind in BACKEND_KINDS:
         backend = resolved.get(f"backends.{kind}.backend")
         if backend is None:
-            if kind in REQUIRED_BACKENDS:
+            if kind in required:
                 problems.append(f"缺少 backends.{kind}.backend（str：command|python" + ("|builtin" if kind in BUILTIN_ALLOWED else "") + "）")
             continue
         if backend not in ("command", "python", "builtin"):
@@ -373,13 +396,15 @@ def validate_config(data: dict, base_dir: Path, check_paths: bool = True) -> tup
 
 
 def load_config(path: str | Path, overrides: dict[str, Any] | None = None,
-                env: dict[str, str] | None = None, check_paths: bool = True) -> Config:
+                env: dict[str, str] | None = None, check_paths: bool = True,
+                required_backends: tuple[str, ...] | None = None) -> Config:
     p = Path(path).expanduser().resolve()
     data = _load_yaml(p)
     _apply_env(data, dict(os.environ) if env is None else env)
     if overrides:
         _apply_overrides(data, overrides)
-    nested, _ = validate_config(data, base_dir=p.parent, check_paths=check_paths)
+    nested, _ = validate_config(data, base_dir=p.parent, check_paths=check_paths,
+                                required_backends=required_backends)
     work_dir = Path(str(nested.get("work_dir", "work")))
     if not work_dir.is_absolute():
         work_dir = p.parent / work_dir

@@ -23,6 +23,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
       - name: Compile
-        run: python -m compileall -q lyric_swap tests
+        run: python -m compileall -q lyric_swap tests examples
       - name: Test
         run: python -m pytest -q
+      - name: Side-path tests (no model weights, no TTY)
+        run: python -m pytest -q tests/test_lyric_edit.py

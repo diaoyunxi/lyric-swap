@@ -55,7 +55,7 @@ def apply_new_lyrics(slots: list[dict], new_text: str,
     if len(changed) == len(grouped) and len(grouped) > 1:
         raise LyricSwapError(
             "检测到整首歌词全部被改写",
-            hint="逐句硬对齐在整首全改时不可靠，建议改用歌词编辑模型一次完成（原唱片段 + 新词 + 参考音色）",
+            hint="逐句硬对齐在整首全改时不可靠；运行 `lyric-swap --config <cfg> lyric-edit` 走歌词编辑旁路一次完成（原唱片段 + 新词 + 参考音色）",
         )
 
     new_slots = [dict(s) for s in slots]

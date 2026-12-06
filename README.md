@@ -6,6 +6,9 @@
 > DTW 锁时、局部替换、响度归一化、混音与自检全部内置；分离、字级对齐、f0 提取、
 > TTS、SVC 五类模型能力通过 adapter 在运行时接入。项目不携带任何权重，也不会
 > 伪造推理结果——没有接好模型时会在对应阶段明确报错并给出下一步。
+>
+> 另有**歌词编辑旁路**（`lyric-edit`）：跨语言 / 整首全改 / 字数不等一次交给模型完成，
+> 绕开 P2–P6。它与主链路是两条独立路线，见下文专章。
 
 ## 流水线
 
@@ -23,9 +26,16 @@
                      ├─P6 SVC 注入原曲 f0──> vocals_new.wav（念白 → 歌唱）
                      │
 原唱人声 ──P7 局部替换 + 混音──> final.wav / ab_compare.wav
+
+────────── 独立旁路（跨语言 / 整首全改 / 字数不等）──────────
+原唱片段 + 新词 + 参考音色 ──lyric-edit adapter──> 整条人声
+                                                   │
+                    伴奏（P1 产物或 input.instrumental）──混音──> final.wav / ab_compare.wav
 ```
 
-核心不变量：
+旁路**不注入原曲 f0、不建槽位表、不校验字数**；P1–P7 与 `all` 完全没改。
+
+核心不变量（针对 P1–P7 主链路）：
 
 1. 音高只在 P6 通过外部 f0 曲线注入，TTS 阶段绝不设置音高，也不做整体变调。
 2. 只重绘新歌词里出现的句子，未改句子直接复用原唱波形。
@@ -64,6 +74,12 @@ lyric-swap --config my.yaml p5
 lyric-swap --config my.yaml tui       # 可选：交互式微调每个字的位置（需要 TTY）
 lyric-swap --config my.yaml p6
 lyric-swap --config my.yaml p7
+```
+
+跨语言 / 整首全改 / 字数不等走**独立旁路**，不进 `all`：
+
+```bash
+lyric-swap --config my.yaml lyric-edit
 ```
 
 `all` 默认**不**进入交互界面（无人值守/CI 会被 TTY 卡住）。要插在 P5 之后：
@@ -154,6 +170,115 @@ params:
 `--skip` 复用 `tui_offsets.json`，或不带 `--tui` 直接 `all`。`all` 未插入 TUI 时也会在
 结尾打印一行提示，不会静默略过这个能力。
 
+## 跨语言 / 整首全改：歌词编辑旁路
+
+P1–P7 建立在「**一字一槽、字数严格相等、原曲 f0 逐帧注入**」之上。跨语言是 N→M 的
+音节重分配，整首全改会让 P7 的「未改句逐样本复用」失去意义。硬塞进去要推翻至少三条
+核心不变量，所以另开一条**独立旁路**，把「原唱片段 + 新词 + 参考音色」一次交给
+歌词编辑模型完成，绕开槽位表、切字、DTW 与 SVC。
+
+```bash
+lyric-swap --config my.yaml lyric-edit         # 单独运行，不进 all
+lyric-swap --config my.yaml lyric-edit --skip  # 复用已生成的产物
+```
+
+P1–P7 与 `all` **完全没改**；`lyric-edit` 不写 `slots.json` / `slots_new.json` /
+`changed_lines.json` / `aligned_dry.wav` / `align_boundaries.json` / `tui_offsets.json`，
+也不调用 P2~P6 的任何函数。它只复用 P1 的伴奏（若已生成）和 P7 的混音 / A/B 函数。
+
+### 配置
+
+在 `my.yaml` 里加第八类 backend（**可选**，不填不影响原有流水线）：
+
+```yaml
+input:
+  instrumental: null   # 可选：伴奏文件；不填则复用 work/instrumental.wav（先跑 p1）
+  vocals: null          # 可选：原唱人声，用于 A/B 与局部替换；不填则复用 work/vocals.wav
+
+params:
+  lyric_edit:
+    mode: vocals                       # vocals | full_mix
+    language: ""                       # 目标语言提示，原样透传，不解析
+    whole_song: false                  # true 时整条人声都用模型输出
+    segments_json: lyric_edit_segments.json
+    max_length_diff_s: 0.5
+
+backends:
+  lyric_edit:
+    backend: command
+    command: "python /your/wrappers/lyric_edit.py --src {src} --dst {dst} --text-file {text_file} --ref {ref} --lang {language} --segments {segments_json}"
+    params: {}
+```
+
+上面 `/your/...` 是**示意**，必须换成你自己的 wrapper；项目里不携带任何真实路径或权重。
+`backend: python` 时填 `module: your_pkg.lyric_edit:edit`，签名
+`def edit(inputs: dict, params: dict) -> dict`，把 WAV 写到 `inputs["dst"]`。
+
+**命令模板可用占位**（按需取用，不必全写；`{src}` `{dst}` 为必填）：
+
+| 占位 | 含义 |
+| --- | --- |
+| `{src}` | 原唱片段（`work/vocals.wav` 或原曲） |
+| `{dst}` | **模型输出 WAV 路径**，必须写到这个路径 |
+| `{song}` `{instrumental}` `{ref}` | 原曲 / 伴奏 / 参考音色 |
+| `{new_lyrics}` `{text_file}` `{text}` | 新歌词文件路径（两个同义）/ 新歌词文本内容 |
+| `{original_lyrics}` | 原歌词路径 |
+| `{model_dir}` `{sr}` `{out_dir}` | 权重目录 / 44100 / 产物目录 |
+| `{language}` `{whole_song}` `{duration_hint_s}` | 目标语言 / true\|false / 参考时长秒 |
+| `{segments_json}` | 可选输出：句级区间 JSON 路径 |
+
+占位用 `shlex.split` 解析后替换成**单个 argv 元素**，不做 shell 二次解释，路径带空格、
+歌词带换行都安全。上游 stderr 原样透传；退出码 0 但没写出 `{dst}` 会报错，不伪装成功。
+
+### 两种 mode
+
+- **`vocals`（默认，推荐）**：模型只输出**整条人声轨**，伴奏由本工具做 LUFS / TP 归一化后
+  混音，**伴奏内容不被修改**。需要先跑 `p1` 生成 `work/instrumental.wav`，或填
+  `input.instrumental`；缺伴奏会明确报错并给出这两种提供方式。
+- **`full_mix`**：模型直接输出完整成品（含伴奏）。本工具只做 44.1k / 等长 / 无削波校验与
+  立体声转换，**不再做伴奏归一化，也无法保证「不改伴奏内容」**——日志会告警，
+  `lyric_edit_manifest.json` 里也会记下这一点。
+
+### 可选 segments（局部替换与 A/B）
+
+模型可以在 `{segments_json}` 写出改过的区间（**绝对秒**，不是帧号 / LRC / 拍号）：
+
+```json
+{"segments": [{"start": 1.2, "end": 2.3, "text": "..."}, {"start": 5.0, "end": 6.1}]}
+```
+
+给了 segments：只在那些区间用新唱替换原唱，**未改区间逐样本复用原唱波形**，A/B 也只
+在这些区间交替。没给（或 `whole_song: true`）：整条人声都用模型输出，A/B 覆盖全曲。
+格式非法（缺 start/end、非数值、倒序、重叠、超出曲长）会明确报错并给出正确格式，
+不会静默忽略。
+
+### 产物
+
+| 文件 | 说明 |
+| --- | --- |
+| `lyric_edit_raw.wav` | 模型原始输出，保留原始采样率便于排查 |
+| `vocals_new.wav` | 规整后的 44.1k 人声（与参考等长） |
+| `final.wav` | 44.1k 立体声成品 |
+| `ab_compare.wav` | 原唱 ↔ 改词交替试听 |
+| `lyric_edit_manifest.json` | mode / 语言 / 区间数 / 原始采样率 / 时长偏差 / 关键告警 |
+| `lyric_edit_segments.json` | 上游可选写出的句级区间 |
+
+`state.json` 登记 `lyric-edit` 阶段，`log.jsonl` 记录 start/done 与长度调整、full_mix 告警。
+
+### ⚠️ 与主链路的根本差异（别当成等价替代）
+
+1. **不注入原曲 f0 曲线**。P1–P7 的「保旋律」是从 `slots.json` 逐帧拼出 f0 再喂给 SVC；
+   这条旁路里旋律保持完全由模型自己负责，`external_f0_injected: false` 会写进 manifest。
+   所以**不提供逐帧保旋律保证**，成品必须靠 A/B 试听验收。
+2. **不做字数 / 槽位校验**。跨语言、字数不等、整首全改正是由它承接的，程序刻意不检查
+   `assert_slot_count`，但也不会自动改词、补字或截断。
+3. 输出时长与参考音频偏差超过 `max_length_diff_s`（默认 0.5s）会**报错**，小偏差才
+   pad/trim 并写 `review.json`，绝不静默伪装对齐成功。
+4. 上游没配 `backends.lyric_edit` 时，`lyric-edit` 会明确报「缺什么 + 怎么填」，不会退回
+   P1–P7 假装跑通；`all` 也不会偷偷把它插进去。
+
+P3 遇到「字数不等 / 跨语言 / 整首全改」时，回退提示现在直接指向这条命令。
+
 ## 输入格式
 
 原歌词与新歌词都支持：
@@ -187,6 +312,8 @@ params:
 | `final.wav` | 最终 44.1k 立体声成品 |
 | `ab_compare.wav` | 改词区间内原唱 ↔ 新唱交替，便于验收 |
 | `state.json` | 阶段状态、耗时、失败信息（断点续跑依据） |
+| `lyric_edit_raw.wav` / `lyric_edit_manifest.json` | 歌词编辑旁路：模型原始输出与运行元数据 |
+| `lyric_edit_segments.json` | 旁路模型可选写出的句级区间（绝对秒） |
 
 ## 配置项
 
@@ -201,6 +328,9 @@ params:
 | `input.new_lyrics` | str(path) | 必填 | 新歌词文本 |
 | `input.reference_voice` | str(path) | 必填 | 参考音色音频 |
 | `input.model_dir` | str(path) | null | 模型权重根目录，可选 |
+| `input.instrumental` | str(path) | null | 伴奏文件，歌词编辑旁路 `mode=vocals` 用；不填则复用 `work/instrumental.wav` |
+| `input.vocals` | str(path) | null | 原唱人声，旁路做 A/B / 局部替换用；不填则复用 `work/vocals.wav` |
+| `input.weights` | list[str] | [] | 需校验存在的权重文件列表 |
 | `work_dir` | str | `work` | 产物目录，相对配置文件解析 |
 | `sr` | int | 44100 | 必须是 44100 |
 | `log_level` | str | INFO | 日志级别 |
@@ -244,6 +374,11 @@ params:
 | `tui.audio_player` | str | 空 | 试听播放器命令模板，必须含 `{file}`；留空只写 WAV 不自动播放 |
 | `tui.player_timeout_s` | float | 30 | 播放器超时秒（1~300） |
 | `tui.auto_in_all` | bool | false | `all` 是否自动插入 TUI（默认否，建议用 `--tui`） |
+| `lyric_edit.mode` | str | `vocals` | 旁路输出模式：`vocals`（模型出人声、本工具混音）/ `full_mix`（模型出成品） |
+| `lyric_edit.language` | str | 空 | 目标语言提示，原样透传给上游，不解析 |
+| `lyric_edit.whole_song` | bool | false | true 时忽略上游 segments，整条人声用模型输出 |
+| `lyric_edit.segments_json` | str | `lyric_edit_segments.json` | 上游可选写出的句级区间文件名（纯文件名） |
+| `lyric_edit.max_length_diff_s` | float | 0.5 | 输出与参考音频的允许时长偏差（0~30s），超限报错 |
 | `p7.vocal_gain` | float | 1.2 | 人声增益 |
 | `p7.lufs` / `true_peak` / `lra` | float | -16 / -1.5 / 11 | 伴奏响度目标 |
 | `p7.fade_ms` | float | 20 | 句边界淡化 |
@@ -254,7 +389,9 @@ params:
 
 ### 后端键
 
-每个 `backends.<kind>`（`separate` / `dereverb` / `reverb` / `align` / `f0` / `tts` / `svc`）支持：
+每个 `backends.<kind>`（`separate` / `dereverb` / `reverb` / `align` / `f0` / `tts` / `svc` / `lyric_edit`）支持。
+其中前五类（`separate` / `align` / `f0` / `tts` / `svc`）是 P1–P7 必填；`dereverb` / `reverb`
+可选；`lyric_edit` 是**独立旁路专用**，不填不影响主链路，`all` 也不会用到它：
 
 | 键 | 类型 | 含义 |
 | --- | --- | --- |
@@ -266,7 +403,7 @@ params:
 | `f0_format` | str | `json` / `npy`，命令行后端 f0 曲线格式 |
 | `f0_callable` | str | 可选，`module:callable`，用于外部 f0 注入 |
 
-## 五类 adapter 接入
+## adapter 接入（P1–P7 五类必填 + 三类可选/旁路）
 
 ### 通用契约
 
@@ -418,6 +555,18 @@ def set_f0_curve(values, hop_s=0.01):
 
 `mix_ratio` 越大音色越像参考、咬字越糊，建议从 0~0.3 起步。
 
+### 歌词编辑（lyric_edit，独立旁路）
+
+**不属于 P1–P7**，由 `lyric-swap --config my.yaml lyric-edit` 单独调用。契约、占位符、
+两种 mode 与 segments 格式见上面「跨语言 / 整首全改：歌词编辑旁路」一节。
+
+最低要求：`command` 模板含 `{src}` `{dst}`，模型把 WAV 写到 `{dst}`；Python 后端签名为
+`def edit(inputs: dict, params: dict) -> dict`。框架不认识任何模型名、不加载权重、不
+臆造第三方参数，只做路径替换、进程/函数调用、产物存在性与音频契约校验。
+
+与主链路的关键差别：**不调用 `set_f0_curve`**，不传 `{f0}` 曲线，不做字数校验。
+`lyric_edit_manifest.json` 会记 `external_f0_injected: false`。
+
 ## 失败回退（已写进代码）
 
 | 现象 | 程序行为 / 建议 |
@@ -426,7 +575,9 @@ def set_f0_curve(values, hop_s=0.01):
 | 成品仍有念白感 / 和声对不上 | 检查 P6 是否真的关闭 auto_f0、key 是否为 0 |
 | 咬字糊 | 降低 `p6.mix_ratio` 或换 SVC 后端 |
 | 金属声 | 缩小伸缩比，或让 P4 按目标时长重合成 |
-| 字数不等 / 跨语言 / 整首全改 | 不硬对齐，打印句 id 与两侧计数，建议改用歌词编辑模型后退出 |
+| 字数不等 / 跨语言 / 整首全改 | 不硬对齐，打印句 id 与两侧计数，提示运行 `lyric-swap --config <cfg> lyric-edit` 后退出 |
+| 旁路缺伴奏 / 缺 backend / 没写出 `{dst}` | 明确列出缺什么与提供方式（先跑 `p1` 或填 `input.instrumental` / `backends.lyric_edit`），非 0 退出 |
+| 旁路输出时长偏差超限 / 削波 / segments 非法 | 报错并给出正确格式或正确输出方式，不静默截断、不忽略 |
 | adapter 上游报错 | 原样透传 stderr，并提示检查 config 里的 backend 命令/模块 |
 | 缺配置/类型错/文件不存在 | 启动时一次性列出所有问题，非 0 退出 |
 
@@ -446,7 +597,9 @@ python -m pytest -q
 6. final.wav 等长、无削波、44.1k；
 7. 配置缺项/类型错/路径不存在时报错可读；
 8. TUI：偏移钳制/复位、序列化校验、渲染确实移动音频、保存不叠加、未改句逐样本一致、无 TTY 报错；
-9. 另有一条 P1→P7 的端到端冒烟测试（假后端，仅验证接线）。
+9. 歌词编辑旁路：跨语言/字数不等不被误拦、两种 mode、segments 合法与非法、缺伴奏可执行报错、
+   上游没写出 `{dst}` 报错、削波/时长偏差拒绝、旁路不写 P2~P6 产物、`all` 不含旁路；
+10. 另有一条 P1→P7 的端到端冒烟测试（假后端，仅验证接线）。
 
 ## 本次加固（相对初版）
 
@@ -484,7 +637,10 @@ python -m pytest -q
 ## 已知限制
 
 - 说话音色 ≠ 歌唱音色：零样本 TTS 的参考音频即使很像，唱起来也会变；这是模型能力问题，不是参数能完全解决的。
-- 字数必须严格相等（中文一字一槽）。多字/少字、跨语言、整首全改不在支持范围，请改用歌词编辑模型。
+- **P1–P7 主链路**要求字数严格相等（中文一字一槽）。多字/少字、跨语言、整首全改请走
+  `lyric-edit` 旁路（见上文），不要硬改主链路的槽位契约。
+- **歌词编辑旁路**不注入原曲 f0，旋律保持完全由模型负责，不提供 P1–P7 那种逐帧保旋律
+  保证；`full_mix` 模式连伴奏也由模型生成。成品必须靠 `ab_compare.wav` 人工验收。
 - P5 产物只是对齐后的念白，不是唱；歌唱性完全依赖 P6 的外部 f0 注入。
 - 内置 align/f0 只是兜底，成品质量取决于你接入的模型。
 - 颤音合并、八度修正都是规则型 DSP，极端演唱（强颤音、真假声快速切换）需要人工复核 `review.json`。

@@ -152,7 +152,7 @@ def assert_slot_count(line_id: int | str, n_slots: int, n_syllables: int, text: 
         raise SlotFormatError(
             f"第 {line_id} 句字数不匹配：原槽位 {n_slots} 个，新词音节 {n_syllables} 个"
             + (f"（新词：{text}）" if text else ""),
-            hint="改词必须保持每句字数相等；如需整句重写或跨语言，请改用歌词编辑模型，不要硬对齐",
+            hint="改词必须保持每句字数相等；如需整句重写/跨语言/整首全改，请运行 `lyric-swap --config <cfg> lyric-edit` 走歌词编辑旁路，不要硬对齐",
         )
 
 

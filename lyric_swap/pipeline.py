@@ -16,17 +16,20 @@ STAGES = [("p1", "p1_separate"), ("p2", "p2_slots"), ("p3", "p3_lyrics"),
 
 # 交互式阶段不进默认 all：无人值守/CI 会被 TTY 卡住，必须显式 --tui 或 config 开启。
 # 位置固定在 P5（切好字）之后、P6（SVC 注入 f0）之前。
+# lyric-edit 是独立旁路，也不进 all：它与 P1~P7 的数据结构互斥，只能单独运行。
 INTERACTIVE_STAGES = ("tui",)
-EXTRA_STAGES = {"tui": "p5_tui"}
+EXTRA_STAGES = {"tui": "p5_tui", "lyric-edit": "lyric_edit"}
+SIDE_STAGES = ("lyric-edit",)
 STAGE_MODULES = {**dict(STAGES), **EXTRA_STAGES}
 
 NEXT_STEP = {
     "p1": "分离失败：检查 backends.separate 的命令/模块、模型目录与显存；确认输出等长双轨",
     "p2": "槽位表失败：先看 review.json；f0 八度乱跳可重提 vocals_dry 或人工修 slots.json",
-    "p3": "新词失败：保持每句字数相等；整句重写/跨语言请改用歌词编辑模型",
+    "p3": "新词失败：保持每句字数相等；整句重写/跨语言/整首全改请运行 `lyric-swap --config <cfg> lyric-edit`",
     "p4": "TTS 失败：确认参考音频与逐句合成接口；时长偏差大时换更稳的 TTS",
     "p5": "切字失败：查看伸缩比与 TTS 字级时间戳；必要时改词或让 P4 按目标时长重合成",
     "tui": "字级微调失败：确认已跑完 P5；需要终端 TTY（或用 --skip 复用 tui_offsets.json）；放弃编辑不会写产物",
+    "lyric-edit": "歌词编辑旁路失败：检查 backends.lyric_edit 的命令/模块与 {dst} 输出；mode=vocals 需先跑 p1 或填 input.instrumental；上游 stderr 已原样透传",
     "p6": "SVC 失败：确认已关闭自动 f0 预测、key=0，且 adapter 真正实现了外部 f0 注入",
     "p7": "混音失败：检查两条人声长度、伴奏响度与句边界参数",
 }
@@ -40,7 +43,9 @@ FALLBACK_RULES: list[tuple[tuple[str, ...], str]] = [
      "咬字糊：降低 params.p6.mix_ratio（建议 0~0.3 起步）或换 SVC backend。"),
     (("金属声", "伸缩比", "stretch"), "金属声：缩小 P5 伸缩比，或让 P4 按 duration_hint_s 重合成。"),
     (("字数不等", "跨语言", "整首全改", "音节", "不支持的字符"),
-     "不要硬对齐：改用「原唱片段 + 新词 + 参考音色」的歌词编辑模型一次完成，免手动对齐。"),
+     "不要硬对齐：运行 `lyric-swap --config <cfg> lyric-edit` 走歌词编辑旁路，"
+     "把「原唱片段 + 新词 + 参考音色」一次交给模型完成，免手动对齐；"
+     "需在 config 填 backends.lyric_edit。"),
     (("削波", "等长", "长度不一致"), "检查 P7 vocal_gain / true_peak，并确认所有中间产物都是 44.1 kHz 等长。"),
 ]
 

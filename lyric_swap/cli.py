@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from pathlib import Path
 
 from . import __version__
 from .config import ConfigError, config_summary, load_config
@@ -17,6 +18,7 @@ STAGE_HELP = {
     "p4": "逐句合成 TTS 干声",
     "p5": "切字、伸缩、DTW 锁时，生成 aligned_dry.wav",
     "tui": "字级位置微调（交互式，P5 后 / P6 前；左右键移动、试听、保存）",
+    "lyric-edit": "歌词编辑旁路：跨语言 / 整首全改 / 字数不等，绕开 P2~P6 一次交给模型完成",
     "p6": "SVC 注入原曲 f0，生成 vocals_new.wav",
     "p7": "局部替换、混音与 A/B 试听",
     "all": "顺序运行 P1~P7",
@@ -57,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="覆盖任意配置键，可重复")
 
     sub = parser.add_subparsers(dest="stage", metavar="<stage>")
-    for name in list(dict(STAGES)) + ["tui"]:
+    for name in list(dict(STAGES)) + ["tui", "lyric-edit"]:
         p = sub.add_parser(name, help=STAGE_HELP.get(name, ""))
         # SUPPRESS：子命令未显式给出时不要覆盖主解析器的全局 --skip/--force
         p.add_argument("--skip", action="store_true", default=argparse.SUPPRESS)
@@ -67,6 +69,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--force", action="store_true", default=argparse.SUPPRESS)
     sub.add_parser("validate", help=STAGE_HELP["validate"])
     return parser
+
+
+def _is_side_only_config(path: str) -> bool:
+    """配置只声明了 lyric_edit 后端、完全没配主链路五类时，走旁路校验语义。
+
+    用于 `validate`：纯旁路配置不该被要求补齐用不到的 P1~P7 backend。
+    只做轻量嗅探（不解析 env/CLI 覆盖），覆盖不到时按主链路语义，行为保守不变。
+    """
+    try:
+        import yaml
+
+        data = yaml.safe_load(Path(path).expanduser().read_text(encoding="utf-8")) or {}
+        be = data.get("backends") or {}
+        has_side = bool((be.get("lyric_edit") or {}).get("backend"))
+        has_main = any((be.get(k) or {}).get("backend")
+                       for k in ("separate", "align", "f0", "tts", "svc"))
+        return has_side and not has_main
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _collect_overrides(args) -> dict:
@@ -91,8 +112,15 @@ def main(argv: list[str] | None = None) -> int:
     if not args.config:
         print("错误：缺少 --config（或环境变量 LYRIC_SWAP_CONFIG）", file=sys.stderr)
         return 2
+    # 歌词编辑旁路不经过 P1~P7，不必要求那五类 backend；缺什么只按旁路契约报。
+    # validate 对「纯旁路配置」也按旁路语义，否则只配了 lyric_edit 的用户无法 validate。
+    side_stage = args.stage == "lyric-edit" or (
+        args.stage == "validate" and _is_side_only_config(args.config))
+    if side_stage:
+        print("配置校验模式：歌词编辑旁路（不要求 P1~P7 五类 backend）")
     try:
-        cfg = load_config(args.config, overrides=_collect_overrides(args))
+        cfg = load_config(args.config, overrides=_collect_overrides(args),
+                          required_backends=("lyric_edit",) if side_stage else None)
     except ConfigError as exc:
         print(str(exc), file=sys.stderr)
         if exc.hint:
@@ -146,6 +174,9 @@ def main(argv: list[str] | None = None) -> int:
     if all_stages and not insert_tui:
         print("提示：如需人工微调每个字的位置，运行 "
               f"`lyric-swap --config {args.config} tui`（或在 all 加 --tui）")
+    if all_stages:
+        print("提示：跨语言 / 整首全改 / 字数不等请用独立旁路 "
+              f"`lyric-swap --config {args.config} lyric-edit`（需填 backends.lyric_edit）")
     return 0
 
 

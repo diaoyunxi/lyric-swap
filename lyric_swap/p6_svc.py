@@ -71,7 +71,8 @@ def run(ctx: Context) -> dict:
             raise LyricSwapError(
                 "当前 SVC 后端未声明/未实现外部 f0 注入，拒绝伪装成功",
                 hint="换用支持显式 f0 条件的 SVC（推理入口能接收逐帧 f0），并在 config 里设置 "
-                     "backends.svc.supports_external_f0: true；或改用「原唱片段 + 新词 + 参考音色」的歌词编辑模型一次完成，免手动对齐",
+                     "backends.svc.supports_external_f0: true；或运行 `lyric-swap --config <cfg> lyric-edit` "
+                     "走歌词编辑旁路（原唱片段 + 新词 + 参考音色）一次完成，免手动对齐",
                 code=4,
             )
 

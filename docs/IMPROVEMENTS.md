@@ -111,3 +111,55 @@ lyric-swap --config config.example.yaml validate   # 应列出所有待填项，
 因为槽位边界没动）。`reuse.ARTIFACTS` 登记 `tui`，`--skip` 复用前会校验偏移文件与
 `changed_lines.json` 一致；校验函数 `_check_json` 必须收到 `cfg` 才能按配置上限核对偏移，
 这里补过一次 `NameError` 防回归测试。
+
+## 七、跨语言 / 整首全改：歌词编辑旁路（B 方案）
+
+TUI 完成并不解锁跨语言——它只在「一字一槽」的同一批槽位里移动读音 ±20ms。
+跨语言是 N→M 音节重分配，硬塞进 P1–P7 要推翻至少三条核心不变量（P3 字数相等、
+`slots_new.json` 九字段锁死、P5 伸缩比按一字≈0.35s 标定）。按原始设计里
+「跨语言改用歌词编辑模型一次完成」的约定，新增**独立旁路** `lyric-edit`，
+P1–P7 与 `all` 一行没改。
+
+**数据流**：`原唱片段 + 新词 + 参考音色 → backends.lyric_edit adapter → 整条人声
+→ （可选局部替换）→ P7 混音/A/B 函数 → final.wav`。刻意不写 `slots.json` /
+`slots_new.json` / `changed_lines.json` / `aligned_dry.wav` / `align_boundaries.json` /
+`tui_offsets.json`，也不调用 P2~P6 任何函数。测试断言这些文件都不存在。
+
+**诚实边界（写进代码不只写文档）**：旁路**不注入原曲 f0**，旋律保持完全由模型负责，
+`lyric_edit_manifest.json` 记 `external_f0_injected: false`；`mode=full_mix` 连伴奏也
+由模型生成，日志告警且 manifest 记「无法保证不改伴奏内容」。这两点都不伪装成
+P1–P7 的等价替代。
+
+**接入方式沿用框架既有规约**：第八类 backend `lyric_edit`，`command` 模板必须含
+`{src}` `{dst}`，其余占位（新词文本/文件、参考音色、语言、时长、segments 等）按需取用；
+`python` 后端签名 `def edit(inputs: dict, params: dict) -> dict`。不臆造任何第三方
+CLI 参数，退出码 0 但没写 `{dst}` 会被 `_check_outputs` 拒绝。上游 stderr 原样透传。
+
+**契约校验**：`mode` 枚举、`segments_json` 必须是纯文件名、`max_length_diff_s` 范围、
+输出时长偏差超限报错、削波拒绝、含 NaN/Inf 拒绝、segments 格式（绝对秒、单调不重叠、
+不超曲长）逐项校验。小偏差才 pad/trim 并写 `review.json` + `log.jsonl`，绝不静默。
+
+**配置分层修复（一个真 bug）**：`validate_config` 原本把五类 backend 写死在 SPEC 的
+`required=True`，旁路入口会被要求补齐用不到的 backend。改成按入口传
+`required_backends`：`lyric-edit` 子命令只要求 `lyric_edit`；`validate` 对「只配了
+lyric_edit、完全没配主五类」的配置自动按旁路语义（轻量嗅探，覆盖不到时保守按主链路）。
+`backends.<kind>.params.*` 透传子键不再误报「未知配置键」，并保留进 `Config.data`。
+
+**混响顺序（另一个真 bug）**：初版把 `apply_builtin_reverb`（含 `lfilter`）加在
+`replace_regions` 之后的整条人声上，污染了未改区间，破坏「未改句逐样本一致」。
+改为只作用于替换源 `new_audio`，与 P7「先处理 vocals_new 再局部替换」一致。
+测试用远离淡化窗的片段逐样本比对拦住。
+
+**编排 / 复用 / 回退**：`lyric-edit` 登记为 `SIDE_STAGES`，不进 `all`、不进
+`INTERACTIVE_STAGES`；`reuse.ARTIFACTS` 登记旁路产物供 `--skip` 复用；P3 字数不等、
+text/schema 的跨语言拒绝、P6 缺外部 f0、base adapter 的替代建议，全部从
+「改用歌词编辑模型」统一改成可执行的 `lyric-swap --config <cfg> lyric-edit`。
+
+**自检**（`tests/test_lyric_edit.py`，21 项，无权重/无网络/无 TTY）：跨语言+字数不等
+正常出成品、旁路不写 P2~P6 产物、两种 mode、segments 合法/非法/整首覆盖、
+缺伴奏可执行报错、没写 `{dst}` 拒绝、削波/时长偏差拒绝、未改区间逐样本一致、
+纯旁路 validate、主链路配置不受影响、`all` 不含旁路、回退提示指向旁路命令。
+全量 91 passed。
+
+README 新增「跨语言 / 整首全改：歌词编辑旁路」专章，含完整配置示例、占位符表、
+两种 mode、segments 格式、产物表与四条「别当成等价替代」的差异说明。

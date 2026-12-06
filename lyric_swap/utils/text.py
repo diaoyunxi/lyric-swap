@@ -61,16 +61,16 @@ def tokenize(text: str, overrides: dict[str, str] | None = None) -> list[dict[st
         if _LATIN.match(ch):
             raise LyricSwapError(
                 f"歌词包含拉丁字符 {ch!r}：{text}",
-                hint="本工具只做中文一字一槽对齐；跨语言/整段外语请改用歌词编辑模型",
+                hint="本工具只做中文一字一槽对齐；跨语言/整段外语请运行 `lyric-swap --config <cfg> lyric-edit` 走歌词编辑旁路",
             )
         if ch.isdigit():
             raise LyricSwapError(
                 f"歌词包含数字 {ch!r}：{text}",
-                hint="数字无法确定音节槽位；请写成中文读法，或改用歌词编辑模型",
+                hint="数字无法确定音节槽位；请写成中文读法，或运行 `lyric-swap --config <cfg> lyric-edit`",
             )
         raise LyricSwapError(
             f"歌词包含不支持的字符 {ch!r}（U+{ord(ch):04X}）：{text}",
-            hint="只支持中文汉字与标点；其他文字请改用歌词编辑模型",
+            hint="只支持中文汉字与标点；其他文字请运行 `lyric-swap --config <cfg> lyric-edit`",
         )
     return tokens
 

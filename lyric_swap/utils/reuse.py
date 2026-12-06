@@ -20,6 +20,8 @@ ARTIFACTS: dict[str, tuple[str, ...]] = {
     "p4": ("tts_dry.wav", "tts_manifest.json"),
     "p5": ("aligned_dry.wav", "aligned_dry.p5.wav", "aligned_manifest.json", "align_boundaries.json"),
     "tui": ("tui_offsets.json", "aligned_dry.wav"),
+    "lyric-edit": ("lyric_edit_raw.wav", "vocals_new.wav", "final.wav",
+                   "ab_compare.wav", "lyric_edit_manifest.json"),
     "p6": ("vocals_new.wav",),
     "p7": ("final.wav", "ab_compare.wav"),
 }

@@ -26,6 +26,7 @@ REQUIRED_PLACEHOLDER: dict[str, tuple[str, ...]] = {
     "f0": ("{audio}",),
     "tts": ("{out_wav}",),
     "svc": ("{src}", "{dst}"),
+    "lyric_edit": ("{src}", "{dst}"),
 }
 
 WEIGHT_HINTS = ("weight", "checkpoint", "ckpt", "model", "encoder", "decoder")
@@ -141,6 +142,7 @@ def _check_invariants(resolved: dict, flat: dict, problems: list[str]) -> None:
         ("params.tui.preview_context_ms", 0.0, 500.0, "TUI 试听上下文 0–500ms"),
         ("params.tui.preview_fade_ms", 1.0, 20.0, "TUI 试听淡化 1–20ms"),
         ("params.tui.player_timeout_s", 1.0, 300.0, "TUI 播放器超时 1–300s"),
+        ("params.lyric_edit.max_length_diff_s", 0.0, 30.0, "歌词编辑输出时长偏差上限 0–30s"),
     )
     for key, lo, hi, why in ranges:
         v = _num(resolved, key, (lo + hi) / 2.0)
@@ -217,6 +219,39 @@ def _check_tui(resolved: dict, problems: list[str]) -> None:
         )
 
 
+def _check_lyric_edit(resolved: dict, problems: list[str]) -> None:
+    """歌词编辑旁路：只校验契约形状，不臆造第三方模型的参数名。
+
+    注意：这里**不**要求原曲 f0 / 字数相等 / 槽位表，那是 P1–P7 的契约；
+    这条旁路的存在意义正是绕开它们。也不要求启动时伴奏已存在（可以先跑 p1）。
+    """
+    mode = str(resolved.get("params.lyric_edit.mode", "vocals") or "")
+    if mode not in ("vocals", "full_mix"):
+        problems.append(
+            f"取值范围错误：params.lyric_edit.mode={mode!r} 只能是 vocals / full_mix；"
+            "应以 config/params.lyric_edit.mode 提供（vocals=模型只出人声，full_mix=模型出成品）"
+        )
+    seg = str(resolved.get("params.lyric_edit.segments_json",
+                           "lyric_edit_segments.json") or "")
+    if not seg or Path(seg).name != seg:
+        problems.append(
+            f"取值范围错误：params.lyric_edit.segments_json={seg!r} 必须是纯文件名；"
+            "产物统一落在 work_dir，不能含目录，例如 lyric_edit_segments.json"
+        )
+    # 命令模板填了就必须能被 shlex 解析（与 command adapter 行为一致）
+    if str(resolved.get("backends.lyric_edit.backend", "") or "") == "command":
+        cmd = str(resolved.get("backends.lyric_edit.command", "") or "")
+        if cmd:
+            try:
+                if not shlex.split(cmd):
+                    problems.append("backends.lyric_edit.command 解析后为空；应以含 {src} {dst} 的命令模板提供")
+            except ValueError as exc:
+                problems.append(
+                    f"backends.lyric_edit.command 不是合法命令模板：{exc}；"
+                    "应以 shlex 可解析的字符串提供"
+                )
+
+
 def _check_tts(resolved: dict, flat: dict, problems: list[str]) -> None:
     cmd = str(resolved.get("backends.tts.command", "") or "").lower()
     for token in FORBIDDEN_TTS_KEYS:
@@ -286,6 +321,7 @@ def validate_hard_constraints(data: dict, resolved: dict, flat: dict, base_dir: 
     _check_invariants(resolved, flat, problems)
     _check_reverb_taps(resolved, problems)
     _check_tui(resolved, problems)
+    _check_lyric_edit(resolved, problems)
     _check_tts(resolved, flat, problems)
     _check_svc(resolved, flat, problems)
     _check_command_placeholders(resolved, problems)
