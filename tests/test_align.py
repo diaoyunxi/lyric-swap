@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from lyric_swap.p5_align import process_line
-from lyric_swap.p7_mix import replace_regions
-from lyric_swap.utils.align import boundary_error_ms, enforce_monotonic
+from qupai.p5_align import process_line
+from qupai.p7_mix import replace_regions
+from qupai.utils.align import boundary_error_ms, enforce_monotonic
 from tests.helpers import make_slots, silence, tone
 
 

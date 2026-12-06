@@ -11,7 +11,7 @@ from .runtime import Context
 from .utils import f0 as f0lib
 from .utils.audio import (find_low_energy_point, load_audio, pad_or_trim,
                           rms, save_audio)
-from .utils.log import LyricSwapError, stage_timer
+from .utils.log import QupaiError, stage_timer
 from .utils.schema import group_by_line, read_json
 
 STAGE = "p6"
@@ -68,10 +68,10 @@ def run(ctx: Context) -> dict:
     with stage_timer(ctx.logger, "p6_svc") as info:
         adapter = build_adapter(ctx.cfg, "svc", work)
         if not adapter.supports_external_f0():
-            raise LyricSwapError(
+            raise QupaiError(
                 "当前 SVC 后端未声明/未实现外部 f0 注入，拒绝伪装成功",
                 hint="换用支持显式 f0 条件的 SVC（推理入口能接收逐帧 f0），并在 config 里设置 "
-                     "backends.svc.supports_external_f0: true；或运行 `lyric-swap --config <cfg> lyric-edit` "
+                     "backends.svc.supports_external_f0: true；或运行 `qupai --config <cfg> lyric-edit` "
                      "走歌词编辑旁路（原唱片段 + 新词 + 参考音色）一次完成，免手动对齐",
                 code=4,
             )
@@ -123,10 +123,10 @@ def run(ctx: Context) -> dict:
                 result = adapter.run(inputs, params)
                 src_out = dst if dst.exists() else result.get("dst")
                 if not src_out or not Path(str(src_out)).exists():
-                    raise LyricSwapError(f"SVC 未生成分片 {dst}", hint="检查 adapter 的 dst 参数与写文件逻辑")
+                    raise QupaiError(f"SVC 未生成分片 {dst}", hint="检查 adapter 的 dst 参数与写文件逻辑")
                 out = load_audio(str(src_out), sr=sr, mono=True)
                 if abs(len(out) - len(seg)) > int(0.2 * sr):
-                    raise LyricSwapError(
+                    raise QupaiError(
                         f"SVC 输出长度异常：{len(out)/sr:.2f}s vs 输入 {len(seg)/sr:.2f}s",
                         hint="检查 SVC 是否改变了时长；必要时在 adapter 内部按输入长度裁剪",
                     )
@@ -143,7 +143,7 @@ def run(ctx: Context) -> dict:
                 processed += 1
 
         if processed == 0:
-            raise LyricSwapError("没有可推理的改词片段", hint="检查 changed_lines.json 与 aligned_dry.wav 是否为空")
+            raise QupaiError("没有可推理的改词片段", hint="检查 changed_lines.json 与 aligned_dry.wav 是否为空")
         save_audio(out_p, vocals_new, sr)
         info.update({"chunks": processed, "mix_ratio": mix_ratio,
                      "crossfade_ms": float(ctx.param("p6.crossfade_ms", 12.0))})

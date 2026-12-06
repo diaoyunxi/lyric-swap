@@ -13,13 +13,13 @@ import pytest
 import soundfile as sf
 import yaml
 
-from lyric_swap import pipeline, p5_tui
-from lyric_swap.config import ConfigError, load_config
-from lyric_swap.runtime import Context
-from lyric_swap.tui_model import (OFFSETS_FILE, TuiSession, TuiState, parse_offsets,
+from qupai import pipeline, p5_tui
+from qupai.config import ConfigError, load_config
+from qupai.runtime import Context
+from qupai.tui_model import (OFFSETS_FILE, TuiSession, TuiState, parse_offsets,
                                   render_aligned, render_line, rows_from_slots)
-from lyric_swap.utils.log import LyricSwapError, StageCancelled, get_logger
-from lyric_swap.utils.schema import write_json
+from qupai.utils.log import QupaiError, StageCancelled, get_logger
+from qupai.utils.schema import write_json
 
 SR = 44100
 HOP = 0.01
@@ -121,13 +121,13 @@ def test_tui_offsets_roundtrip_and_parse_errors():
     parsed = parse_offsets(json.loads(json.dumps(data)), rows, 20.0)
     assert parsed[4] == -10.0 and parsed[3] == 0.0
 
-    with pytest.raises(LyricSwapError) as exc:
+    with pytest.raises(QupaiError) as exc:
         parse_offsets({"version": 1, "offsets": {"999": 5.0}}, rows, 20.0)
     assert "不一致" in str(exc.value)
-    with pytest.raises(LyricSwapError) as exc:
+    with pytest.raises(QupaiError) as exc:
         parse_offsets({"version": 99, "offsets": {}}, rows, 20.0)
     assert "版本" in str(exc.value)
-    with pytest.raises(LyricSwapError) as exc:
+    with pytest.raises(QupaiError) as exc:
         parse_offsets({"version": 1, "offsets": {"3": 50.0}}, rows, 20.0)
     assert "超出" in str(exc.value)
 
@@ -325,7 +325,7 @@ def test_tui_stage_skip_reuses_saved_offsets(tmp_path):
 
 def test_tui_stage_requires_tty_when_no_driver(tmp_path):
     work = _work(tmp_path)
-    with pytest.raises(LyricSwapError) as exc:
+    with pytest.raises(QupaiError) as exc:
         p5_tui.run(_ctx(work))
     assert "TTY" in str(exc.value) or "curses" in str(exc.value)
     assert not (work / OFFSETS_FILE).exists()
@@ -333,7 +333,7 @@ def test_tui_stage_requires_tty_when_no_driver(tmp_path):
 
 def test_reuse_validates_tui_offsets_with_config(tmp_path):
     """防回归：_check_json 必须收到 cfg，否则 tui_offsets.json 复用会误报 NameError。"""
-    from lyric_swap.utils.reuse import validate_stage_artifacts
+    from qupai.utils.reuse import validate_stage_artifacts
 
     work = _work(tmp_path)
     st = TuiState(_rows(), max_offset_ms=20.0)
@@ -368,7 +368,7 @@ def test_all_inserts_tui_between_p5_and_p6(tmp_path, monkeypatch):
 
 
 def test_cli_registers_tui_subcommand_and_tui_flag():
-    from lyric_swap.cli import build_parser
+    from qupai.cli import build_parser
 
     p = build_parser()
     args = p.parse_args(["--config", "c.yaml", "tui", "--skip"])

@@ -1,6 +1,6 @@
 """交互式字级位置微调：位于 P5（切好字）之后、P6（SVC 注入 f0）之前。
 
-`lyric-swap --config my.yaml tui` 单独运行；`all --tui` 会在 P5 后插入本阶段。
+`qupai --config my.yaml tui` 单独运行；`all --tui` 会在 P5 后插入本阶段。
 无人值守（无 TTY / CI）时不会静默跳过：要么用 --skip 复用 tui_offsets.json，
 要么明确报错并给出下一步提示。
 
@@ -15,7 +15,7 @@ from typing import Any, Callable
 from .runtime import Context
 from .tui_model import (ALIGNED_FILE, BOUNDARIES_FILE, OFFSETS_FILE,
                         TuiSession, TuiState, parse_offsets, rows_from_slots)
-from .utils.log import LyricSwapError, StageCancelled, log_event, stage_timer
+from .utils.log import QupaiError, StageCancelled, log_event, stage_timer
 from .utils.schema import read_json
 
 STAGE = "tui"
@@ -28,16 +28,16 @@ HELP = (
 
 def _require_tty() -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise LyricSwapError(
+        raise QupaiError(
             "交互式 TUI 需要终端（stdin/stdout 都是 TTY），当前环境不是",
-            hint="在真实终端里运行 `lyric-swap --config <cfg> tui`；无人值守重跑用 `--skip` "
+            hint="在真实终端里运行 `qupai --config <cfg> tui`；无人值守重跑用 `--skip` "
                  "复用 work/tui_offsets.json，或不带 --tui 直接 `all`",
             code=2,
         )
     try:
         import curses  # noqa: F401
     except ImportError as exc:
-        raise LyricSwapError(
+        raise QupaiError(
             "当前 Python 没有 curses 模块（Windows 常见）",
             hint="用 Linux/macOS 终端运行；或用 --skip 复用已保存的 tui_offsets.json",
             code=2,
@@ -49,9 +49,9 @@ def _build_session(ctx: Context) -> TuiSession:
     sr = int(ctx.cfg.get("sr", 44100))
     for name in ("slots_new.json", "changed_lines.json", ALIGNED_FILE):
         if not (work / name).exists():
-            raise LyricSwapError(
+            raise QupaiError(
                 f"缺上游产物 work/{name}",
-                hint="先运行 `lyric-swap --config <cfg> p5`（或 `all` 跑到 P5）；TUI 需要切好字的干声",
+                hint="先运行 `qupai --config <cfg> p5`（或 `all` 跑到 P5）；TUI 需要切好字的干声",
             )
     slots = read_json(work / "slots_new.json")
     changed = [int(x) for x in read_json(work / "changed_lines.json")]
@@ -87,7 +87,7 @@ def _draw(stdscr: Any, session: TuiSession, status: str, show_help: bool) -> Non
 
     h, w = stdscr.getmaxyx()
     if h < 16 or w < 60:
-        raise LyricSwapError(
+        raise QupaiError(
             f"终端太小（{w}x{h}），TUI 至少需要 60 列 x 16 行",
             hint="放大终端窗口后重试；或 --skip 复用已保存的偏移",
         )
@@ -100,7 +100,7 @@ def _draw(stdscr: Any, session: TuiSession, status: str, show_help: bool) -> Non
             stdscr.addnstr(y, 0, text, max(1, w - 1), attr)
 
     state = session.state
-    line(0, "lyric-swap · 字级位置微调（P5 之后 / SVC 之前）", bold)
+    line(0, "qupai · 字级位置微调（P5 之后 / SVC 之前）", bold)
     line(1, "─" * (w - 1))
     line(2, f" 共 {len(state.rows)} 字 · 步长 ±{state.step_ms:g}ms · 上限 ±{state.max_offset_ms:g}ms "
             f"· 44.1kHz · 绝对秒", bold)
@@ -224,7 +224,7 @@ def _curses_loop(stdscr: Any, session: TuiSession) -> str:
     try:
         _draw(stdscr, session, status, show_help)
         curses.napms(500)
-    except (LyricSwapError, curses.error):
+    except (QupaiError, curses.error):
         pass
     return outcome
 

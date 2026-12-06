@@ -32,7 +32,7 @@ from .p7_mix import (apply_builtin_reverb, build_ab, merge_spans, mix_final,
 from .runtime import Context
 from .utils.audio import (check_no_clipping, load_audio, pad_or_trim, save_audio,
                           to_stereo)
-from .utils.log import LyricSwapError, log_event, stage_timer
+from .utils.log import QupaiError, log_event, stage_timer
 from .utils.schema import append_review, write_json
 
 STAGE = "lyric-edit"
@@ -62,9 +62,9 @@ def _optional_audio(cfg: Any, key: str, work: Path, default_name: str) -> Path |
 
 def _require_file(p: Path | None, what: str, hint: str) -> Path:
     if p is None or not p.exists():
-        raise LyricSwapError(f"缺{what}：{p if p is not None else '(未配置)'}", hint=hint)
+        raise QupaiError(f"缺{what}：{p if p is not None else '(未配置)'}", hint=hint)
     if not p.is_file():
-        raise LyricSwapError(f"{what} 不是文件：{p}", hint=hint)
+        raise QupaiError(f"{what} 不是文件：{p}", hint=hint)
     return p
 
 
@@ -74,7 +74,7 @@ def validate_segments(data: Any, total_s: float, source: str) -> list[tuple[floa
     约定：{"segments": [{"start": 1.2, "end": 2.3, "text": "..."}, ...]}
     """
     if not isinstance(data, dict) or not isinstance(data.get("segments"), list):
-        raise LyricSwapError(
+        raise QupaiError(
             f"{source} 格式错误：顶层应为对象且含 segments 数组",
             hint='应写成 {"segments": [{"start": 1.2, "end": 2.3}]}，单位是绝对秒；'
                  "不需要区间时直接不要生成该文件",
@@ -82,31 +82,31 @@ def validate_segments(data: Any, total_s: float, source: str) -> list[tuple[floa
     out: list[tuple[float, float]] = []
     for i, seg in enumerate(data["segments"]):
         if not isinstance(seg, dict) or "start" not in seg or "end" not in seg:
-            raise LyricSwapError(
+            raise QupaiError(
                 f"{source} 第 {i} 段必须含 start / end 两个键",
                 hint='每段形如 {"start": 1.2, "end": 2.3}，绝对秒',
             )
         try:
             s, e = float(seg["start"]), float(seg["end"])
         except (TypeError, ValueError) as exc:
-            raise LyricSwapError(
+            raise QupaiError(
                 f"{source} 第 {i} 段 start/end 必须是数值：{exc}",
                 hint="时间一律用绝对秒 float，不用帧号、LRC 或小节拍号",
             ) from exc
         if not (math.isfinite(s) and math.isfinite(e)) or s < 0 or e <= s:
-            raise LyricSwapError(
+            raise QupaiError(
                 f"{source} 第 {i} 段区间非法：start={s}, end={e}（需 0 <= start < end）",
                 hint="修正时间戳；不要靠排序或截断掩盖上游错误",
             )
         if s > total_s + 1e-6:
-            raise LyricSwapError(
+            raise QupaiError(
                 f"{source} 第 {i} 段起点 {s:.3f}s 超出音频总长 {total_s:.3f}s",
                 hint="上游时间戳应是绝对秒且不超过输入音频长度",
             )
         out.append((s, min(e, total_s)))
     for i in range(1, len(out)):
         if out[i][0] < out[i - 1][1] - 1e-6:
-            raise LyricSwapError(
+            raise QupaiError(
                 f"{source} 第 {i} 段与第 {i-1} 段重叠（{out[i-1]} / {out[i]}）",
                 hint="区间必须单调不重叠；重叠请在上游先合并",
             )
@@ -119,10 +119,10 @@ def _read_raw(path: Path) -> tuple[np.ndarray, int]:
 
     data, file_sr = sf.read(str(path), always_2d=True, dtype="float64")
     if data.size == 0 or len(data) == 0:
-        raise LyricSwapError(f"歌词编辑模型输出为空音频：{path}",
+        raise QupaiError(f"歌词编辑模型输出为空音频：{path}",
                              hint="检查 backends.lyric_edit 的命令/模块是否真的写了 WAV")
     if not np.all(np.isfinite(data)):
-        raise LyricSwapError(f"歌词编辑模型输出含 NaN/Inf：{path}",
+        raise QupaiError(f"歌词编辑模型输出含 NaN/Inf：{path}",
                              hint="上游推理数值溢出；换权重或降低输入电平后重试")
     check_no_clipping(data, f"backends.lyric_edit 输出 {path.name}")
     mono = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
@@ -145,7 +145,7 @@ def run(ctx: Context) -> dict:
     max_diff_s = float(ctx.param("lyric_edit.max_length_diff_s", 0.5))
 
     if mode not in MODES:
-        raise LyricSwapError(
+        raise QupaiError(
             f"params.lyric_edit.mode={mode!r} 不支持，只能是 {MODES}",
             hint="vocals=模型只出人声、由本工具混音；full_mix=模型直接出完整成品",
         )
@@ -167,7 +167,7 @@ def run(ctx: Context) -> dict:
 
         text = new_lyrics.read_text(encoding="utf-8")
         if not text.strip():
-            raise LyricSwapError("新歌词文件为空", hint="写入要改成的新词；跨语言可直接写目标语言文字")
+            raise QupaiError("新歌词文件为空", hint="写入要改成的新词；跨语言可直接写目标语言文字")
         original_text = lyrics.read_text(encoding="utf-8")
 
         # 参考长度：优先伴奏，其次原曲
@@ -180,7 +180,7 @@ def run(ctx: Context) -> dict:
         if mode == "vocals":
             instrumental_p = _require_file(
                 instrumental_p, "伴奏（input.instrumental 或 work/instrumental.wav）",
-                "先运行 `lyric-swap --config <cfg> p1` 生成 instrumental.wav，"
+                "先运行 `qupai --config <cfg> p1` 生成 instrumental.wav，"
                 "或在 config 里填 input.instrumental 指向你自己的伴奏文件",
             )
             instrumental = load_audio(instrumental_p, sr=sr, mono=True)
@@ -190,7 +190,7 @@ def run(ctx: Context) -> dict:
         src_p = original_vocals_p or song
         segments_p = work / Path(segments_name).name  # 只取文件名，禁止写穿 work 目录
         if Path(segments_name).name != segments_name:
-            raise LyricSwapError(
+            raise QupaiError(
                 f"params.lyric_edit.segments_json 只能是文件名，不能含路径：{segments_name!r}",
                 hint="产物统一落在 work_dir；以纯文件名提供，例如 lyric_edit_segments.json",
             )
@@ -232,7 +232,7 @@ def run(ctx: Context) -> dict:
             params.setdefault(k, v)
         result = adapter.run(inputs, params)
         if not raw_p.exists():
-            raise LyricSwapError(
+            raise QupaiError(
                 f"歌词编辑后端返回成功但没有写出 {raw_p}",
                 hint="检查 config.backends.lyric_edit 的输出路径占位是否写成 {dst}",
             )
@@ -242,7 +242,7 @@ def run(ctx: Context) -> dict:
         raw_s = len(raw_mono) / raw_sr
         diff_s = abs(raw_s - total_s)
         if diff_s > max_diff_s + 1e-9:
-            raise LyricSwapError(
+            raise QupaiError(
                 f"歌词编辑输出时长 {raw_s:.3f}s 与参考 {total_s:.3f}s 偏差 {diff_s:.3f}s "
                 f"超过 params.lyric_edit.max_length_diff_s={max_diff_s:g}s",
                 hint="让模型按输入音频时长输出，或调大 max_length_diff_s；"
@@ -269,7 +269,7 @@ def run(ctx: Context) -> dict:
             try:
                 seg_data = json.loads(segments_p.read_text(encoding="utf-8"))
             except json.JSONDecodeError as exc:
-                raise LyricSwapError(
+                raise QupaiError(
                     f"{segments_p.name} 不是合法 JSON：{exc}",
                     hint='应写成 {"segments": [{"start": 1.2, "end": 2.3}]}，或删除该文件',
                 ) from exc

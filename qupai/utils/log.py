@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 
-class LyricSwapError(RuntimeError):
+class QupaiError(RuntimeError):
     """所有可预期的业务错误。CLI 捕获后打印 hint 并以非 0 退出。"""
 
     def __init__(self, message: str, hint: str | None = None, code: int = 2):
@@ -24,14 +24,14 @@ class LyricSwapError(RuntimeError):
         self.code = code
 
 
-class StageCancelled(LyricSwapError):
+class StageCancelled(QupaiError):
     """交互式阶段被用户主动放弃；不算内部错误，但必须非 0 退出且不写产物。"""
 
     def __init__(self, message: str, hint: str | None = None):
         super().__init__(message, hint=hint, code=4)
 
 
-class AdapterError(LyricSwapError):
+class AdapterError(QupaiError):
     """外部模型适配层错误，保留上游 stdout/stderr。"""
 
     def __init__(self, message: str, hint: str | None = None,
@@ -49,14 +49,14 @@ _EVENT_DIR: Path | None = None
 def setup_logging(level: str = "INFO") -> None:
     global _CONFIGURED
     if _CONFIGURED:
-        logging.getLogger("lyric_swap").setLevel(level.upper())
+        logging.getLogger("qupai").setLevel(level.upper())
         return
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter(
         "[%(asctime)s] %(levelname)-7s %(name)s | %(message)s",
         datefmt="%H:%M:%S",
     ))
-    root = logging.getLogger("lyric_swap")
+    root = logging.getLogger("qupai")
     root.handlers.clear()
     root.addHandler(handler)
     root.setLevel(level.upper())
@@ -84,7 +84,7 @@ def log_event(stage: str, level: str = "info", **fields: Any) -> None:
 
 
 def get_logger(name: str) -> logging.Logger:
-    return logging.getLogger(f"lyric_swap.{name}")
+    return logging.getLogger(f"qupai.{name}")
 
 
 def log_kv(logger: logging.Logger, event: str, **fields: Any) -> None:

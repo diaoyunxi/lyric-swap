@@ -7,7 +7,7 @@ import numpy as np
 
 from .runtime import Context
 from .utils.f0 import median_f0
-from .utils.log import LyricSwapError, stage_timer
+from .utils.log import QupaiError, stage_timer
 from .utils.schema import append_review, assert_slot_count, group_by_line, read_json, write_json
 from .utils.text import parse_lyrics
 
@@ -34,7 +34,7 @@ def apply_new_lyrics(slots: list[dict], new_text: str,
     listed = {int(l["line"]) for l in new_lines}
     unknown = listed - set(grouped)
     if unknown:
-        raise LyricSwapError(
+        raise QupaiError(
             f"新歌词引用了不存在的句 id：{sorted(unknown)}",
             hint=f"原曲只有这些句 id：{sorted(grouped)}；检查 `<句id>|<新词>` 的 id",
         )
@@ -53,9 +53,9 @@ def apply_new_lyrics(slots: list[dict], new_text: str,
         changed.append(lid)
 
     if len(changed) == len(grouped) and len(grouped) > 1:
-        raise LyricSwapError(
+        raise QupaiError(
             "检测到整首歌词全部被改写",
-            hint="逐句硬对齐在整首全改时不可靠；运行 `lyric-swap --config <cfg> lyric-edit` 走歌词编辑旁路一次完成（原唱片段 + 新词 + 参考音色）",
+            hint="逐句硬对齐在整首全改时不可靠；运行 `qupai --config <cfg> lyric-edit` 走歌词编辑旁路一次完成（原唱片段 + 新词 + 参考音色）",
         )
 
     new_slots = [dict(s) for s in slots]

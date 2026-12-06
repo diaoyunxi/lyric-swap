@@ -12,7 +12,7 @@ from .runtime import Context
 from .utils.align import boundary_error_ms, dtw_lock_line
 from .utils.audio import (find_low_energy_point, load_audio, pad_or_trim,
                           save_audio, time_stretch)
-from .utils.log import LyricSwapError, stage_timer
+from .utils.log import QupaiError, stage_timer
 from .utils.schema import append_review, group_by_line, read_json, write_json
 
 STAGE = "p5"
@@ -47,7 +47,7 @@ def process_line(tts_audio: np.ndarray, char_ts: list[dict], line_slots: list[di
         e = find_low_energy_point(tts_audio, max(s + 1, e_nom), sr,
                                   search_ms=cut_search_ms, max_shift_ms=CUT_MAX_SHIFT_MS)
         if e - s < int(0.02 * sr):
-            raise LyricSwapError(
+            raise QupaiError(
                 f"槽位 idx={slot['idx']}「{slot['char']}」的 TTS 片段过短（{max(e-s,0)/sr*1000:.0f}ms）",
                 hint="检查 TTS 字级时间戳；必要时让 TTS 更慢地吐字或换后端",
             )
@@ -66,7 +66,7 @@ def process_line(tts_audio: np.ndarray, char_ts: list[dict], line_slots: list[di
                 "stretch_ratio": round(ratio, 4),
             })
         if not (stretch_min <= ratio <= stretch_max):
-            raise LyricSwapError(
+            raise QupaiError(
                 f"槽位 idx={slot['idx']}「{slot['char']}」伸缩比 {ratio:.3f} 超出 [{stretch_min}, {stretch_max}]",
                 hint="改词或重新分配槽位，让每字时长更接近；不要强行拉伸，否则出现金属声",
             )
@@ -117,7 +117,7 @@ def run(ctx: Context) -> dict:
         for lid in changed:
             key = str(lid)
             if key not in manifest.get("lines", {}):
-                raise LyricSwapError(f"TTS manifest 缺少第 {lid} 句", hint="重跑 P4")
+                raise QupaiError(f"TTS manifest 缺少第 {lid} 句", hint="重跑 P4")
             entry = manifest["lines"][key]
             tts = load_audio(entry["wav"], sr=sr, mono=True)
             line_slots = grouped[lid]
@@ -151,7 +151,7 @@ def run(ctx: Context) -> dict:
             b["realized_end"] = b["expected_end"]
             b["error_ms"] = round(abs(float(b["cut_shift_ms"])), 3)
         if max_cut > BOUNDARY_LIMIT_MS:
-            raise LyricSwapError(
+            raise QupaiError(
                 f"aligned_dry 字级边界误差 {max_cut:.1f}ms 超过 {BOUNDARY_LIMIT_MS:.0f}ms",
                 hint="检查 P4 字级时间戳与 P5 切口搜索窗口；不要静默放行，必要时重跑 P4",
             )

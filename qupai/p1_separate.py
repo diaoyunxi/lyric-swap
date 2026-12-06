@@ -9,7 +9,7 @@ from .adapters.command import CommandAdapter
 from .adapters.registry import build_adapter
 from .runtime import Context
 from .utils.audio import check_no_clipping, load_audio, pad_or_trim, peak, save_audio
-from .utils.log import LyricSwapError, stage_timer
+from .utils.log import QupaiError, stage_timer
 
 STAGE = "p1"
 OUTPUTS = ("instrumental.wav", "vocals.wav", "vocals_dry.wav")
@@ -38,7 +38,7 @@ def run(ctx: Context) -> dict:
         adapter.run(inputs, params)
 
         if not instr_p.exists() or not voc_p.exists():
-            raise LyricSwapError(
+            raise QupaiError(
                 "分离后缺少 instrumental.wav 或 vocals.wav",
                 hint="检查分离 adapter 是否按 inputs 里的目标路径写文件",
             )
@@ -48,7 +48,7 @@ def run(ctx: Context) -> dict:
         check_no_clipping(ins, "instrumental")
         check_no_clipping(voc, "vocals")
         if abs(len(ins) - len(voc)) > int(0.05 * sr):
-            raise LyricSwapError(
+            raise QupaiError(
                 f"两轨长度不一致：instrumental {len(ins)/sr:.3f}s，vocals {len(voc)/sr:.3f}s",
                 hint="分离模型必须输出等长双轨；检查是否被分段处理后未拼回",
             )
@@ -67,7 +67,7 @@ def run(ctx: Context) -> dict:
             ctx.logger.info("调用去混响后端 %s", dr.describe())
             dr.run(din, dparams)
             if not dry_p.exists():
-                raise LyricSwapError("去混响未生成 vocals_dry.wav", hint="检查 dereverb adapter 的 dst 参数")
+                raise QupaiError("去混响未生成 vocals_dry.wav", hint="检查 dereverb adapter 的 dst 参数")
         elif ctx.param("p1.allow_vocals_as_dry", False):
             import shutil
 
@@ -75,7 +75,7 @@ def run(ctx: Context) -> dict:
             ctx.logger.warning("未配置 dereverb，按 allow_vocals_as_dry=true 直接复用 vocals.wav；"
                                "潮湿人声会明显拉低 f0 质量")
         else:
-            raise LyricSwapError(
+            raise QupaiError(
                 "未配置 backends.dereverb，且未显式允许 vocals 当干声",
                 hint="要么接入去混响/去和声模型，要么在 config 设置 params.p1.allow_vocals_as_dry: true 并接受 f0 质量下降",
             )
@@ -83,6 +83,6 @@ def run(ctx: Context) -> dict:
         dry = load_audio(dry_p, sr=sr, mono=True)
         check_no_clipping(dry, "vocals_dry")
         if abs(len(dry) - n) > int(0.05 * sr):
-            raise LyricSwapError("vocals_dry 与 vocals 长度不一致", hint="去混响必须保持时长不变")
+            raise QupaiError("vocals_dry 与 vocals 长度不一致", hint="去混响必须保持时长不变")
         save_audio(dry_p, pad_or_trim(dry, n), sr)
     return {"instrumental": str(instr_p), "vocals": str(voc_p), "vocals_dry": str(dry_p), **info}

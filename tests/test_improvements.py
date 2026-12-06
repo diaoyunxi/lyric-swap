@@ -10,15 +10,15 @@ import pytest
 import soundfile as sf
 import yaml
 
-from lyric_swap import config_constraints
-from lyric_swap.cli import build_parser
-from lyric_swap.config import ConfigError, load_config
-from lyric_swap.p5_align import process_line
-from lyric_swap.p7_mix import build_ab, clamp_shift_to_line, replace_regions
-from lyric_swap.utils.audio import find_low_energy_point
-from lyric_swap.utils.log import log_event, set_event_log_dir
-from lyric_swap.utils.reuse import validate_stage_artifacts
-from lyric_swap.utils.schema import (ReviewBook, SlotFormatError, detect_changed_lines,
+from qupai import config_constraints
+from qupai.cli import build_parser
+from qupai.config import ConfigError, load_config
+from qupai.p5_align import process_line
+from qupai.p7_mix import build_ab, clamp_shift_to_line, replace_regions
+from qupai.utils.audio import find_low_energy_point
+from qupai.utils.log import log_event, set_event_log_dir
+from qupai.utils.reuse import validate_stage_artifacts
+from qupai.utils.schema import (ReviewBook, SlotFormatError, detect_changed_lines,
                                      line_intervals, validate_new_slots, validate_review)
 from tests.helpers import make_slots, silence, tone
 
@@ -236,9 +236,9 @@ def test_no_phantom_config_keys():
     import re
     from pathlib import Path
 
-    import lyric_swap
+    import qupai
 
-    root = Path(lyric_swap.__file__).parent
+    root = Path(qupai.__file__).parent
     spec = (root / "config.py").read_text(encoding="utf-8")
     declared = {k[len("params."):]
                 for k in re.findall(r'"(params\.[a-z0-9_.]+)"\s*:\s*\(', spec)}
@@ -264,7 +264,7 @@ def test_chunk_overlap_are_ranges_not_fixed_values(tmp_path):
 
 
 def test_p6_crossfade_ms_changes_fade_length():
-    from lyric_swap.p6_svc import crossfade_samples
+    from qupai.p6_svc import crossfade_samples
 
     sr = 44100
     long_buf = sr * 5
@@ -276,8 +276,8 @@ def test_p6_crossfade_ms_changes_fade_length():
 
 
 def test_reverb_taps_are_configurable():
-    from lyric_swap.config import SPEC
-    from lyric_swap.p7_mix import DEFAULT_REVERB_TAPS, apply_builtin_reverb
+    from qupai.config import SPEC
+    from qupai.p7_mix import DEFAULT_REVERB_TAPS, apply_builtin_reverb
 
     assert SPEC["params.p7.reverb_taps"][2] == DEFAULT_REVERB_TAPS
     x = np.zeros(SR, dtype=np.float32)
@@ -290,7 +290,7 @@ def test_reverb_taps_are_configurable():
 
 
 def test_speech_thresholds_are_configurable(tmp_path):
-    from lyric_swap.p4_tts import voice_looks_like_speech
+    from qupai.p4_tts import voice_looks_like_speech
 
     p = tmp_path / "ref.wav"
     t = np.arange(int(2.0 * SR)) / SR
@@ -392,7 +392,7 @@ def test_command_adapter_keeps_chinese_text_as_one_argv(tmp_path, monkeypatch):
     """shlex.split 之后替换占位，中文含空格也必须保持单个 argv 元素。"""
     import subprocess
 
-    from lyric_swap.adapters.command import CommandAdapter
+    from qupai.adapters.command import CommandAdapter
 
     data = _base_cfg(tmp_path)
     data["backends"]["tts"]["command"] = "tts -p {text} --out {out_wav} --ref {ref}"

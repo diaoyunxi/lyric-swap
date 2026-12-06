@@ -7,7 +7,7 @@ from typing import Any, Iterable
 
 import yaml
 
-from .utils.log import LyricSwapError, get_logger
+from .utils.log import QupaiError, get_logger
 
 logger = get_logger("config")
 
@@ -120,7 +120,7 @@ def _all_spec() -> dict[str, tuple[str, bool, Any, str]]:
 SPEC = _all_spec()
 
 
-class ConfigError(LyricSwapError):
+class ConfigError(QupaiError):
     def __init__(self, problems: list[str]):
         self.problems = problems
         body = "\n  - ".join(problems)
@@ -252,7 +252,7 @@ def _flatten_into(container: dict, dotted: str, value: Any) -> None:
 
 
 def _apply_env(data: dict, env: dict[str, str]) -> None:
-    prefix = "LYRIC_SWAP__"
+    prefix = "QUPAI__"
     for k, v in env.items():
         if not k.startswith(prefix):
             continue

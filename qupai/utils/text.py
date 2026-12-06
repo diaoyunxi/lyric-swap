@@ -5,7 +5,7 @@ import re
 import unicodedata
 from typing import Any
 
-from .log import LyricSwapError
+from .log import QupaiError
 
 _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _LATIN = re.compile(r"[A-Za-z]")
@@ -59,18 +59,18 @@ def tokenize(text: str, overrides: dict[str, str] | None = None) -> list[dict[st
             i += 1
             continue
         if _LATIN.match(ch):
-            raise LyricSwapError(
+            raise QupaiError(
                 f"歌词包含拉丁字符 {ch!r}：{text}",
-                hint="本工具只做中文一字一槽对齐；跨语言/整段外语请运行 `lyric-swap --config <cfg> lyric-edit` 走歌词编辑旁路",
+                hint="本工具只做中文一字一槽对齐；跨语言/整段外语请运行 `qupai --config <cfg> lyric-edit` 走歌词编辑旁路",
             )
         if ch.isdigit():
-            raise LyricSwapError(
+            raise QupaiError(
                 f"歌词包含数字 {ch!r}：{text}",
-                hint="数字无法确定音节槽位；请写成中文读法，或运行 `lyric-swap --config <cfg> lyric-edit`",
+                hint="数字无法确定音节槽位；请写成中文读法，或运行 `qupai --config <cfg> lyric-edit`",
             )
-        raise LyricSwapError(
+        raise QupaiError(
             f"歌词包含不支持的字符 {ch!r}（U+{ord(ch):04X}）：{text}",
-            hint="只支持中文汉字与标点；其他文字请运行 `lyric-swap --config <cfg> lyric-edit`",
+            hint="只支持中文汉字与标点；其他文字请运行 `qupai --config <cfg> lyric-edit`",
         )
     return tokens
 
@@ -88,7 +88,7 @@ def parse_lyrics(text: str, overrides: dict[str, str] | None = None) -> list[dic
             head, _, body = line.partition("|")
             head = head.strip()
             if not head.isdigit():
-                raise LyricSwapError(
+                raise QupaiError(
                     f"歌词行格式错误：{raw!r}",
                     hint="句 id 必须是整数，格式为 `<句id>|<词>`",
                 )
@@ -98,7 +98,7 @@ def parse_lyrics(text: str, overrides: dict[str, str] | None = None) -> list[dic
             lid = auto
             body = line
         if lid in used:
-            raise LyricSwapError(f"句 id 重复：{lid}", hint="每句 id 必须唯一")
+            raise QupaiError(f"句 id 重复：{lid}", hint="每句 id 必须唯一")
         toks = tokenize(body, overrides)
         if not toks:
             continue
@@ -106,5 +106,5 @@ def parse_lyrics(text: str, overrides: dict[str, str] | None = None) -> list[dic
         auto = max(auto, lid) + 1
         lines.append({"line": lid, "text": body, "tokens": toks})
     if not lines:
-        raise LyricSwapError("歌词为空", hint="检查歌词文件路径与内容")
+        raise QupaiError("歌词为空", hint="检查歌词文件路径与内容")
     return lines

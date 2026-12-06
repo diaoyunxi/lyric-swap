@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from lyric_swap.config import ConfigError, load_config, validate_config
-from lyric_swap.utils.schema import (SlotFormatError, assert_slot_count,
+from qupai.config import ConfigError, load_config, validate_config
+from qupai.utils.schema import (SlotFormatError, assert_slot_count,
                                      validate_new_slots, validate_slots)
 from tests.helpers import make_slots
 

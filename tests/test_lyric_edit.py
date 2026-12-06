@@ -13,11 +13,11 @@ import pytest
 import soundfile as sf
 import yaml
 
-from lyric_swap import lyric_edit, pipeline
-from lyric_swap.config import ConfigError, load_config
-from lyric_swap.pipeline import run
-from lyric_swap.utils.log import AdapterError, LyricSwapError
-from lyric_swap.utils.schema import read_json
+from qupai import lyric_edit, pipeline
+from qupai.config import ConfigError, load_config
+from qupai.pipeline import run
+from qupai.utils.log import AdapterError, QupaiError
+from qupai.utils.schema import read_json
 
 SR = 44100
 
@@ -175,7 +175,7 @@ def test_validate_segments_accepts_and_rejects():
         {"segments": [{"start": 1.0, "end": 2.0}, {"start": 1.5, "end": 2.5}]},
     ]
     for b in bad:
-        with pytest.raises(LyricSwapError) as exc:
+        with pytest.raises(QupaiError) as exc:
             lyric_edit.validate_segments(b, 3.45, "seg.json")
         assert "seg.json" in str(exc.value)
 
@@ -281,7 +281,7 @@ def test_whole_song_ignores_segments(tmp_path):
 def test_missing_instrumental_reports_actionable_hint(tmp_path):
     base, p = _base(tmp_path, with_instrumental=False)
     cfg = _load(p)
-    with pytest.raises(LyricSwapError) as exc:
+    with pytest.raises(QupaiError) as exc:
         run(cfg, stage="lyric-edit", force=True)
     text = str(exc.value) + " " + (exc.value.hint or "")
     assert "instrumental" in text
@@ -297,14 +297,14 @@ def test_upstream_returns_success_without_output_is_rejected(tmp_path):
 
 def test_clipped_output_is_rejected(tmp_path):
     _, p = _base(tmp_path, module="tests.fake_backends:lyric_edit_clipped")
-    with pytest.raises(LyricSwapError) as exc:
+    with pytest.raises(QupaiError) as exc:
         run(_load(p), stage="lyric-edit", force=True)
     assert "削波" in str(exc.value)
 
 
 def test_length_mismatch_over_limit_is_rejected(tmp_path):
     _, p = _base(tmp_path, module="tests.fake_backends:lyric_edit_short")
-    with pytest.raises(LyricSwapError) as exc:
+    with pytest.raises(QupaiError) as exc:
         run(_load(p), stage="lyric-edit", force=True)
     assert "偏差" in str(exc.value) and "max_length_diff_s" in str(exc.value)
 
@@ -314,7 +314,7 @@ def test_bad_segments_file_is_rejected(tmp_path):
     data = yaml.safe_load(p.read_text(encoding="utf-8"))
     data["backends"]["lyric_edit"]["module"] = "tests.fake_backends:lyric_edit_bad_segments"
     p.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
-    with pytest.raises(LyricSwapError) as exc:
+    with pytest.raises(QupaiError) as exc:
         run(_load(p), stage="lyric-edit", force=True)
     assert "区间非法" in str(exc.value) or "segments" in str(exc.value)
 
@@ -359,7 +359,7 @@ def test_skip_reuses_side_artifacts(tmp_path):
 
 def test_validate_accepts_side_only_config(tmp_path):
     """纯旁路配置跑 validate 不该被要求补齐主链路五类 backend。"""
-    from lyric_swap.cli import _is_side_only_config, main
+    from qupai.cli import _is_side_only_config, main
 
     _, p = _base(tmp_path)
     assert _is_side_only_config(str(p)) is True
@@ -382,7 +382,7 @@ def test_validate_accepts_side_only_config(tmp_path):
 
 
 def test_cli_registers_lyric_edit_subcommand():
-    from lyric_swap.cli import build_parser
+    from qupai.cli import build_parser
 
     p = build_parser()
     args = p.parse_args(["--config", "c.yaml", "lyric-edit", "--skip"])
@@ -392,8 +392,8 @@ def test_cli_registers_lyric_edit_subcommand():
 
 
 def test_fallback_hint_points_to_side_command():
-    from lyric_swap.pipeline import enrich_error
-    from lyric_swap.utils.log import LyricSwapError
+    from qupai.pipeline import enrich_error
+    from qupai.utils.log import QupaiError
 
-    exc = enrich_error("p3", LyricSwapError("第 2 句字数不匹配：原槽位 3 个，新词音节 12 个"))
+    exc = enrich_error("p3", QupaiError("第 2 句字数不匹配：原槽位 3 个，新词音节 12 个"))
     assert "lyric-edit" in (exc.hint or "")

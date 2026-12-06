@@ -1,6 +1,6 @@
 # 远程初版的问题与本次加固
 
-本文件记录对仓库初版（单次提交 `feat: lyric-swap 歌声改词流水线`）的通读结论，
+本文件记录对仓库初版（首次提交）的通读结论，
 以及本次把另一套实现的长处**移植**过来时改了什么。保留初版的 `input.*` 配置结构、
 `builtin` 无权重兜底、`state.json`、`validate` 子命令与 CLI 形态，没有整体替换。
 
@@ -17,7 +17,7 @@
 | 7 | `--skip` 只看文件存在 | 损坏 WAV / 半截 JSON / 采样率不对 / 长度不对的产物都会被静默复用，断点续跑不可靠 |
 | 8 | `slots_new.json` 校验漏字段 | 只校验 `start/end/energy/f0_hz/vuv`，`idx/line/editable/f0_suspect` 被改写不报错；`review.json` 无结构校验，`append_review` 纯追加会重复膨胀 |
 | 9 | P2 重叠切片 f0 后片覆盖前片 | `f0_all[off:end] = f0c[...]` 直接赋值，2s 重叠区的 f0 由最后一个切片决定，可能引入跳变 |
-| 10 | CLI 全局 `--skip/--force` 被子解析器覆盖 | 子解析器同名参数默认值 `False` 覆盖主解析器，`lyric-swap --skip --config x p2` 实际不复用 |
+| 10 | CLI 全局 `--skip/--force` 被子解析器覆盖 | 子解析器同名参数默认值 `False` 覆盖主解析器，`qupai --skip --config x p2` 实际不复用 |
 | 11 | 失败提示分散 | 只有按阶段写死的 `NEXT_STEP`，没有按「现象」给替代方案（八度乱跳 / 念白感 / 咬字糊 / 金属声） |
 | 12 | 4 个配置项「写了不生效」 | `p2.force` / `p2.silence_db` / `p6.silence_db` / `p6.crossfade_ms` 声明在 config 里但代码从不读取；尤其 `p6.crossfade_ms` 写着 12.0，P6 实际用硬编码 `0.012*sr` |
 
@@ -43,7 +43,7 @@
 
 ## 三、保留的初版优点（没有推倒重来）
 
-- `input.*` / `params.*` 配置分层、`LYRIC_SWAP__*` 环境变量、`--set` 覆盖优先级
+- `input.*` / `params.*` 配置分层、`QUPAI__*` 环境变量、`--set` 覆盖优先级
 - `backend=builtin` 的能量对齐 / 自相关 f0 无权重兜底，便于跑通链路与自检
 - 歌词解析支持内联拼音 `重(zhong4)要` 与 `pinyin_overrides`，跨语言/数字明确拒绝
 - `CommandAdapter` 的 shlex 安全替换、缺占位检测、超时、上游 stdout/stderr 原样透传
@@ -56,8 +56,8 @@
 ```bash
 python -m pip install -e ".[dev]"
 python -m pytest -q
-python -m compileall -q lyric_swap tests
-lyric-swap --config config.example.yaml validate   # 应列出所有待填项，非 0 退出
+python -m compileall -q qupai tests
+qupai --config config.example.yaml validate   # 应列出所有待填项，非 0 退出
 ```
 
 ## 五、后续修正：假可调键、过度约束与阈值外提
@@ -153,7 +153,7 @@ lyric_edit、完全没配主五类」的配置自动按旁路语义（轻量嗅�
 **编排 / 复用 / 回退**：`lyric-edit` 登记为 `SIDE_STAGES`，不进 `all`、不进
 `INTERACTIVE_STAGES`；`reuse.ARTIFACTS` 登记旁路产物供 `--skip` 复用；P3 字数不等、
 text/schema 的跨语言拒绝、P6 缺外部 f0、base adapter 的替代建议，全部从
-「改用歌词编辑模型」统一改成可执行的 `lyric-swap --config <cfg> lyric-edit`。
+「改用歌词编辑模型」统一改成可执行的 `qupai --config <cfg> lyric-edit`。
 
 **自检**（`tests/test_lyric_edit.py`，21 项，无权重/无网络/无 TTY）：跨语言+字数不等
 正常出成品、旁路不写 P2~P6 产物、两种 mode、segments 合法/非法/整首覆盖、

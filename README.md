@@ -1,4 +1,4 @@
-# lyric-swap
+# qupai（曲牌）
 
 保旋律、保伴奏、换歌词、换音色的本地歌声改词流水线。
 
@@ -54,38 +54,52 @@ python -m pip install -r requirements.txt
 
 要求 Python >= 3.10。读取 mp3/flac 等格式依赖 `soundfile` 背后的 libsndfile/ffmpeg。
 
+### 更名说明
+
+本项目已更名为 **qupai（曲牌）**。如果你的环境里还留着旧版，迁移时改三处即可：
+
+| 旧 | 新 |
+| --- | --- |
+| 仓库 `.../lyric-swap` | `.../qupai`（旧 URL 由 GitHub 自动重定向） |
+| 命令 `lyric-swap` | `qupai` |
+| 环境变量 `LYRIC_SWAP_CONFIG` / `LYRIC_SWAP__*` | `QUPAI_CONFIG` / `QUPAI__*` |
+
+Python 包名由 `lyric_swap` 改为 `qupai`（`from qupai import ...`）。**旧环境变量前缀不再生效**，
+旧配置里的 `LYRIC_SWAP__*` 需改成 `QUPAI__*`；`work/` 下的产物文件名、阶段名
+（`p1`~`p7` / `tui` / `lyric-edit`）与数据契约全部不变，历史产物可直接继续用。
+
 ## 快速开始
 
 ```bash
 cp config.example.yaml my.yaml
 # 编辑 my.yaml：填 input.* 四个必填路径，以及五类 backend
-lyric-swap --config my.yaml validate
-lyric-swap --config my.yaml all
+qupai --config my.yaml validate
+qupai --config my.yaml all
 ```
 
 分阶段运行（每阶段可独立重跑，产物落盘可复用）：
 
 ```bash
-lyric-swap --config my.yaml p1
-lyric-swap --config my.yaml p2 --skip      # 已有产物则复用
-lyric-swap --config my.yaml p3
-lyric-swap --config my.yaml p4
-lyric-swap --config my.yaml p5
-lyric-swap --config my.yaml tui       # 可选：交互式微调每个字的位置（需要 TTY）
-lyric-swap --config my.yaml p6
-lyric-swap --config my.yaml p7
+qupai --config my.yaml p1
+qupai --config my.yaml p2 --skip      # 已有产物则复用
+qupai --config my.yaml p3
+qupai --config my.yaml p4
+qupai --config my.yaml p5
+qupai --config my.yaml tui       # 可选：交互式微调每个字的位置（需要 TTY）
+qupai --config my.yaml p6
+qupai --config my.yaml p7
 ```
 
 跨语言 / 整首全改 / 字数不等走**独立旁路**，不进 `all`：
 
 ```bash
-lyric-swap --config my.yaml lyric-edit
+qupai --config my.yaml lyric-edit
 ```
 
 `all` 默认**不**进入交互界面（无人值守/CI 会被 TTY 卡住）。要插在 P5 之后：
 
 ```bash
-lyric-swap --config my.yaml --all --tui
+qupai --config my.yaml --all --tui
 # 或 config 里设 params.tui.auto_in_all: true
 # 重跑且不想再进界面：加 --skip 复用 work/tui_offsets.json
 ```
@@ -93,12 +107,12 @@ lyric-swap --config my.yaml --all --tui
 配置覆盖优先级：`--config` 文件 < 环境变量 < CLI 参数。
 
 ```bash
-LYRIC_SWAP__INPUT__SONG=/data/a.wav \
-LYRIC_SWAP__PARAMS__P7__VOCAL_GAIN=1.1 \
-lyric-swap --config my.yaml p7
+QUPAI__INPUT__SONG=path/to/song.wav \
+QUPAI__PARAMS__P7__VOCAL_GAIN=1.1 \
+qupai --config my.yaml p7
 
-lyric-swap --config my.yaml --song /data/a.wav --new-lyrics /data/new.txt all
-lyric-swap --config my.yaml --set params.p6.mix_ratio=0.2 p6
+qupai --config my.yaml --song path/to/song.wav --new-lyrics path/to/new.txt all
+qupai --config my.yaml --set params.p6.mix_ratio=0.2 p6
 ```
 
 ## 交互式字级微调（TUI）
@@ -108,14 +122,14 @@ lyric-swap --config my.yaml --set params.p6.mix_ratio=0.2 p6
 会把原曲旋律压上去，改位置就晚了。
 
 ```bash
-lyric-swap --config my.yaml tui          # 单独运行，需先跑完 P5
-lyric-swap --config my.yaml --all --tui  # 全链路，在 P5 后自动插入
+qupai --config my.yaml tui          # 单独运行，需先跑完 P5
+qupai --config my.yaml --all --tui  # 全链路，在 P5 后自动插入
 ```
 
 界面（curses，标准库，无新增依赖）：
 
 ```
-lyric-swap · 字级位置微调（P5 之后 / SVC 之前）
+qupai · 字级位置微调（P5 之后 / SVC 之前）
  #  idx 句 字  拼音    名义start   end      偏移   实际start
 >1   3  2  你  ni3      1.200   1.550   +10.0ms   1.210
  2   4  2  好  hao3     1.550   1.900    +0.0ms   1.550
@@ -178,8 +192,8 @@ P1–P7 建立在「**一字一槽、字数严格相等、原曲 f0 逐帧注入
 歌词编辑模型完成，绕开槽位表、切字、DTW 与 SVC。
 
 ```bash
-lyric-swap --config my.yaml lyric-edit         # 单独运行，不进 all
-lyric-swap --config my.yaml lyric-edit --skip  # 复用已生成的产物
+qupai --config my.yaml lyric-edit         # 单独运行，不进 all
+qupai --config my.yaml lyric-edit --skip  # 复用已生成的产物
 ```
 
 P1–P7 与 `all` **完全没改**；`lyric-edit` 不写 `slots.json` / `slots_new.json` /
@@ -510,7 +524,7 @@ export LLAMA_TTS_MMPROJ=<mmproj.gguf 的绝对路径>
 export LLAMA_TTS_LANG=zh
 export LLAMA_TTS_MS_PER_FRAME=80      # 可选：每帧毫秒数，按你本地模型核对，文档说明该值随模型变化
 export LLAMA_TTS_EXTRA_ARGS='["--temp","0.9"]'   # 可选：按本地版本补采样/推理参数
-lyric-swap --config my.yaml validate && lyric-swap --config my.yaml p4
+qupai --config my.yaml validate && qupai --config my.yaml p4
 ```
 
 wrapper 的**参数名可用 `LLAMA_TTS_ARG_*` 覆盖**（如 `LLAMA_TTS_ARG_OUTPUT`），因为
@@ -557,7 +571,7 @@ def set_f0_curve(values, hop_s=0.01):
 
 ### 歌词编辑（lyric_edit，独立旁路）
 
-**不属于 P1–P7**，由 `lyric-swap --config my.yaml lyric-edit` 单独调用。契约、占位符、
+**不属于 P1–P7**，由 `qupai --config my.yaml lyric-edit` 单独调用。契约、占位符、
 两种 mode 与 segments 格式见上面「跨语言 / 整首全改：歌词编辑旁路」一节。
 
 最低要求：`command` 模板含 `{src}` `{dst}`，模型把 WAV 写到 `{dst}`；Python 后端签名为
@@ -575,7 +589,7 @@ def set_f0_curve(values, hop_s=0.01):
 | 成品仍有念白感 / 和声对不上 | 检查 P6 是否真的关闭 auto_f0、key 是否为 0 |
 | 咬字糊 | 降低 `p6.mix_ratio` 或换 SVC 后端 |
 | 金属声 | 缩小伸缩比，或让 P4 按目标时长重合成 |
-| 字数不等 / 跨语言 / 整首全改 | 不硬对齐，打印句 id 与两侧计数，提示运行 `lyric-swap --config <cfg> lyric-edit` 后退出 |
+| 字数不等 / 跨语言 / 整首全改 | 不硬对齐，打印句 id 与两侧计数，提示运行 `qupai --config <cfg> lyric-edit` 后退出 |
 | 旁路缺伴奏 / 缺 backend / 没写出 `{dst}` | 明确列出缺什么与提供方式（先跑 `p1` 或填 `input.instrumental` / `backends.lyric_edit`），非 0 退出 |
 | 旁路输出时长偏差超限 / 削波 / segments 非法 | 报错并给出正确格式或正确输出方式，不静默截断、不忽略 |
 | adapter 上游报错 | 原样透传 stderr，并提示检查 config 里的 backend 命令/模块 |
@@ -605,7 +619,7 @@ python -m pytest -q
 
 保留初版的 `input.*` 分层、`builtin` 无权重兜底、`state.json` 与 CLI 形态，补上了几处会破坏核心不变量或让断点续跑不可靠的缺口，完整评审见 [docs/IMPROVEMENTS.md](docs/IMPROVEMENTS.md)。
 
-**启动校验（`lyric-swap --config my.yaml validate` 现在会拦）**
+**启动校验（`qupai --config my.yaml validate` 现在会拦）**
 - 依赖 numpy / scipy / yaml / soundfile；可选 `input.weights` 与 `backends.*.params` 里的权重路径必须存在
 - 核心不变量：`params.f0.hop_s=0.01`、伸缩比 0.8–1.25、交叉淡化 5–10ms、句边界淡化 10–30ms、边界微调 ±50ms、`mix_ratio` 0–1；`p2.chunk_s/overlap_s` 只做范围/关系校验（默认 30/2 可调）
 - TTS 禁令：命令模板出现 `{pitch}/{f0}/{key}/{melody}`、params 出现音高键、或开启 `reverb/bgm` → 直接拒绝启动（音高只在 P6 注入）

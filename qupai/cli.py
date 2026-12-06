@@ -1,4 +1,4 @@
-"""lyric-swap 命令行入口。"""
+"""qupai 命令行入口。"""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,7 @@ from pathlib import Path
 from . import __version__
 from .config import ConfigError, config_summary, load_config
 from .pipeline import STAGES, run
-from .utils.log import AdapterError, LyricSwapError, set_event_log_dir, setup_logging
+from .utils.log import AdapterError, QupaiError, set_event_log_dir, setup_logging
 
 STAGE_HELP = {
     "p1": "分离人声/伴奏并生成 vocals_dry",
@@ -37,12 +37,12 @@ OVERRIDES = {
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="lyric-swap",
-        description="保旋律、保伴奏、换歌词、换音色：本地歌声改词流水线",
+        prog="qupai",
+        description="曲牌 qupai：保旋律、保伴奏、换歌词、换音色的本地歌声改词流水线",
     )
-    parser.add_argument("--config", default=os.environ.get("LYRIC_SWAP_CONFIG"),
-                        help="YAML 配置文件路径（也可用环境变量 LYRIC_SWAP_CONFIG）")
-    parser.add_argument("--version", action="version", version=f"lyric-swap {__version__}")
+    parser.add_argument("--config", default=os.environ.get("QUPAI_CONFIG"),
+                        help="YAML 配置文件路径（也可用环境变量 QUPAI_CONFIG）")
+    parser.add_argument("--version", action="version", version=f"qupai {__version__}")
     parser.add_argument("--all", action="store_true", dest="run_all", help="运行全部阶段")
     parser.add_argument("--tui", action="store_true",
                         help="在 all 的 P5 之后插入交互式字级微调（需要 TTY；默认不插入）")
@@ -98,7 +98,7 @@ def _collect_overrides(args) -> dict:
             out[key] = val
     for item in args.set or []:
         if "=" not in item:
-            raise LyricSwapError(f"--set 需要 KEY=VALUE，实际：{item!r}",
+            raise QupaiError(f"--set 需要 KEY=VALUE，实际：{item!r}",
                                  hint="例如 --set params.p6.mix_ratio=0.1")
         k, _, v = item.partition("=")
         out[k.strip()] = v
@@ -110,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if not args.config:
-        print("错误：缺少 --config（或环境变量 LYRIC_SWAP_CONFIG）", file=sys.stderr)
+        print("错误：缺少 --config（或环境变量 QUPAI_CONFIG）", file=sys.stderr)
         return 2
     # 歌词编辑旁路不经过 P1~P7，不必要求那五类 backend；缺什么只按旁路契约报。
     # validate 对「纯旁路配置」也按旁路语义，否则只配了 lyric_edit 的用户无法 validate。
@@ -126,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
         if exc.hint:
             print(f"提示：{exc.hint}", file=sys.stderr)
         return exc.code
-    except LyricSwapError as exc:
+    except QupaiError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return exc.code
 
@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         if exc.hint:
             print(f"提示：{exc.hint}", file=sys.stderr)
         return exc.code
-    except LyricSwapError as exc:
+    except QupaiError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         if exc.hint:
             print(f"提示：{exc.hint}", file=sys.stderr)
@@ -173,10 +173,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  {k}: {v}")
     if all_stages and not insert_tui:
         print("提示：如需人工微调每个字的位置，运行 "
-              f"`lyric-swap --config {args.config} tui`（或在 all 加 --tui）")
+              f"`qupai --config {args.config} tui`（或在 all 加 --tui）")
     if all_stages:
         print("提示：跨语言 / 整首全改 / 字数不等请用独立旁路 "
-              f"`lyric-swap --config {args.config} lyric-edit`（需填 backends.lyric_edit）")
+              f"`qupai --config {args.config} lyric-edit`（需填 backends.lyric_edit）")
     return 0
 
 

@@ -14,7 +14,7 @@ from .utils import f0 as f0lib
 from .utils.align import energy_align_chars, enforce_monotonic
 from .utils.audio import (find_low_energy_point, load_audio, pad_or_trim,
                           peak, rms_envelope, save_audio)
-from .utils.log import LyricSwapError, get_logger, stage_timer
+from .utils.log import QupaiError, get_logger, stage_timer
 from .utils.schema import append_review, write_json
 from .utils.text import parse_lyrics
 
@@ -73,7 +73,7 @@ def _align_chunk(adapter: BaseAdapter, audio_path: Path, chars: list[str], sr: i
             data = data.get("chars") or data.get("words")
         if isinstance(data, list):
             return data
-    raise LyricSwapError(
+    raise QupaiError(
         f"对齐 adapter 未返回字级时间戳（{tag}）",
         hint="command 后端需把 JSON 写到 {alignment_json}；python 后端需返回 {\"chars\": [{char,start,end}]}",
     )
@@ -96,7 +96,7 @@ def _f0_chunk(adapter: BaseAdapter, audio_path: Path, sr: int, hop_s: float,
         f0 = np.asarray(data["f0_hz"], dtype=np.float64)
         conf = np.asarray(data["confidence"], dtype=np.float64) if "confidence" in data else np.ones_like(f0)
         return f0, conf
-    raise LyricSwapError(
+    raise QupaiError(
         f"f0 adapter 未返回曲线（{tag}）",
         hint="command 后端需写出 npz（f0_hz, confidence）；python 后端返回 {\"f0_hz\": array, \"confidence\": array}",
     )
@@ -118,7 +118,7 @@ def run(ctx: Context) -> dict:
     sr = int(ctx.cfg.get("sr", 44100))
     hop_s = float(ctx.param("f0.hop_s", 0.01))
     if abs(hop_s - 0.01) > 1e-9:
-        raise LyricSwapError(f"params.f0.hop_s 必须为 0.01，当前 {hop_s}",
+        raise QupaiError(f"params.f0.hop_s 必须为 0.01，当前 {hop_s}",
                              hint="数据契约固定 10ms/帧（100fps）")
 
     with stage_timer(ctx.logger, "p2_slots") as info:
@@ -130,7 +130,7 @@ def run(ctx: Context) -> dict:
             for tok in line["tokens"]:
                 flat.append({"line": line["line"], "char": tok["char"], "pinyin": tok["pinyin"]})
         if not flat:
-            raise LyricSwapError("原歌词没有可用汉字")
+            raise QupaiError("原歌词没有可用汉字")
 
         # 1) 粗对齐：只用于分片时决定每个切片包含哪些字
         coarse = energy_align_chars(dry, [c["char"] for c in flat], sr)
@@ -148,7 +148,7 @@ def run(ctx: Context) -> dict:
         if not chunked:
             ts = _align_chunk(align, work / "vocals_dry.wav", [c["char"] for c in flat], sr, work, "full")
             if len(ts) != len(flat):
-                raise LyricSwapError(
+                raise QupaiError(
                     f"对齐返回 {len(ts)} 个字，原歌词有 {len(flat)} 个",
                     hint="检查对齐 adapter 是否按输入 chars 顺序返回",
                 )
@@ -166,7 +166,7 @@ def run(ctx: Context) -> dict:
                 save_audio(chunk_wav, dry[s0:s1], sr)
                 try:
                     ts = _align_chunk(align, chunk_wav, [flat[i]["char"] for i in sel], sr, work, f"{ci:03d}")
-                except LyricSwapError as exc:
+                except QupaiError as exc:
                     msg = str(exc).lower()
                     recoverable = any(k in msg for k in (
                         "未返回字级时间戳", "缺词", "missing", "not found", "未找到",
@@ -219,7 +219,7 @@ def run(ctx: Context) -> dict:
                 conf_acc[off:end] = np.maximum(conf_acc[off:end], confc[:take])
                 frame_cnt[off:end] += 1.0
             if ci == 0 and np.count_nonzero(confc) == 0:
-                raise LyricSwapError(
+                raise QupaiError(
                     "f0 adapter 返回的置信度全为 0",
                     hint="检查 f0 后端是否使用 vocals_dry.wav、是否真的产出逐帧置信度",
                 )

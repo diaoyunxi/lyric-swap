@@ -115,7 +115,7 @@ def _run(argv: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="lyric-swap P4 → llama.cpp/llama-tts 适配层")
+    ap = argparse.ArgumentParser(description="qupai P4 → llama.cpp/llama-tts 适配层")
     ap.add_argument("--text", required=True)
     ap.add_argument("--out-wav", required=True)
     ap.add_argument("--ref", required=True)

@@ -3,13 +3,13 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "lyric-swap"
+name = "qupai"
 version = "0.1.0"
-description = "保旋律、保伴奏、换歌词、换音色的本地歌声改词流水线"
+description = "曲牌 qupai：保旋律、保伴奏、换歌词、换音色的本地歌声改词流水线"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
-authors = [{name = "lyric-swap contributors"}]
+authors = [{name = "qupai contributors"}]
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
@@ -22,10 +22,10 @@ dev = ["pytest>=7.0"]
 pinyin = ["pypinyin>=0.49"]
 
 [project.scripts]
-lyric-swap = "lyric_swap.cli:main"
+qupai = "qupai.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["lyric_swap*"]
+include = ["qupai*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

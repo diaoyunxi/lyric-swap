@@ -10,7 +10,7 @@ from .adapters.registry import build_adapter
 from .runtime import Context
 from .utils.audio import (db, integrated_loudness, load_audio, normalize_lufs,
                           pad_or_trim, peak, save_audio, to_stereo, true_peak)
-from .utils.log import LyricSwapError, stage_timer
+from .utils.log import QupaiError, stage_timer
 from .utils.schema import line_intervals, read_json
 
 STAGE = "p7"
@@ -38,7 +38,7 @@ def replace_regions(original: np.ndarray, new: np.ndarray,
                     fade_ms: float = 20.0) -> np.ndarray:
     """按样本区间替换；区间外逐样本保持 original 不变。"""
     if len(original) != len(new):
-        raise LyricSwapError("替换时两条人声长度不一致", hint="检查 P6 是否按原曲长度输出")
+        raise QupaiError("替换时两条人声长度不一致", hint="检查 P6 是否按原曲长度输出")
     out = np.array(original, copy=True)
     fade = max(0, int(round(fade_ms / 1000.0 * sr)))
     for s, e in merge_spans(regions):
@@ -164,7 +164,7 @@ def run(ctx: Context) -> dict:
         spans: list[tuple[float, float]] = []
         for lid in changed:
             if lid not in intervals:
-                raise LyricSwapError(f"句 {lid} 在 slots_new.json 中不存在", hint="重跑 P3 生成 changed_lines.json")
+                raise QupaiError(f"句 {lid} 在 slots_new.json 中不存在", hint="重跑 P3 生成 changed_lines.json")
             nominal_s, nominal_e = intervals[lid]
             s, e = clamp_shift_to_line(nominal_s, nominal_e, shift_s)
             spans.append((s * sr, e * sr))

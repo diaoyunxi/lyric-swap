@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .config import Config
 from .runtime import Context
-from .utils.log import LyricSwapError, get_logger, log_event, set_event_log_dir
+from .utils.log import QupaiError, get_logger, log_event, set_event_log_dir
 from .utils.reuse import validate_stage_artifacts
 from .utils.schema import read_json, write_json
 
@@ -25,7 +25,7 @@ STAGE_MODULES = {**dict(STAGES), **EXTRA_STAGES}
 NEXT_STEP = {
     "p1": "分离失败：检查 backends.separate 的命令/模块、模型目录与显存；确认输出等长双轨",
     "p2": "槽位表失败：先看 review.json；f0 八度乱跳可重提 vocals_dry 或人工修 slots.json",
-    "p3": "新词失败：保持每句字数相等；整句重写/跨语言/整首全改请运行 `lyric-swap --config <cfg> lyric-edit`",
+    "p3": "新词失败：保持每句字数相等；整句重写/跨语言/整首全改请运行 `qupai --config <cfg> lyric-edit`",
     "p4": "TTS 失败：确认参考音频与逐句合成接口；时长偏差大时换更稳的 TTS",
     "p5": "切字失败：查看伸缩比与 TTS 字级时间戳；必要时改词或让 P4 按目标时长重合成",
     "tui": "字级微调失败：确认已跑完 P5；需要终端 TTY（或用 --skip 复用 tui_offsets.json）；放弃编辑不会写产物",
@@ -43,14 +43,14 @@ FALLBACK_RULES: list[tuple[tuple[str, ...], str]] = [
      "咬字糊：降低 params.p6.mix_ratio（建议 0~0.3 起步）或换 SVC backend。"),
     (("金属声", "伸缩比", "stretch"), "金属声：缩小 P5 伸缩比，或让 P4 按 duration_hint_s 重合成。"),
     (("字数不等", "跨语言", "整首全改", "音节", "不支持的字符"),
-     "不要硬对齐：运行 `lyric-swap --config <cfg> lyric-edit` 走歌词编辑旁路，"
+     "不要硬对齐：运行 `qupai --config <cfg> lyric-edit` 走歌词编辑旁路，"
      "把「原唱片段 + 新词 + 参考音色」一次交给模型完成，免手动对齐；"
      "需在 config 填 backends.lyric_edit。"),
     (("削波", "等长", "长度不一致"), "检查 P7 vocal_gain / true_peak，并确认所有中间产物都是 44.1 kHz 等长。"),
 ]
 
 
-def enrich_error(stage: str, exc: LyricSwapError) -> LyricSwapError:
+def enrich_error(stage: str, exc: QupaiError) -> QupaiError:
     """按异常文本追加现象对应的回退建议，并保留原有 hint。"""
     text = str(exc)
     hints = [h for keys, h in FALLBACK_RULES if any(k in text for k in keys)]
@@ -65,7 +65,7 @@ def run_one(cfg: Config, name: str, skip: bool = False, force: bool = False) -> 
     logger = get_logger(name)
     ctx = Context(cfg=cfg, work=cfg.work_dir, logger=logger, skip=skip, force=force)
     if name not in STAGE_MODULES:
-        raise LyricSwapError(f"未知阶段 {name!r}",
+        raise QupaiError(f"未知阶段 {name!r}",
                              hint=f"可用阶段：{', '.join(STAGE_MODULES)} / all / validate")
     module = importlib.import_module(f".{STAGE_MODULES[name]}", __package__)
     return module.run(ctx)
@@ -78,7 +78,7 @@ def _load_state(work: Path) -> dict:
             data = read_json(p)
             if isinstance(data, dict):
                 return data
-        except LyricSwapError:
+        except QupaiError:
             pass
     return {"stages": {}}
 
@@ -96,7 +96,7 @@ def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
     else:
         names = [stage] if stage else []
     if not names:
-        raise LyricSwapError("没有指定阶段", hint="使用 lyric-swap --config <cfg> p1 ... 或 all")
+        raise QupaiError("没有指定阶段", hint="使用 qupai --config <cfg> p1 ... 或 all")
     results = {}
     for name in names:
         t0 = time.perf_counter()
@@ -110,7 +110,7 @@ def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
                 effective_skip = False
         try:
             res = run_one(cfg, name, skip=effective_skip, force=force)
-        except LyricSwapError as exc:
+        except QupaiError as exc:
             exc = enrich_error(name, exc)
             state["stages"][name] = {
                 "status": "failed", "time": time.strftime("%Y-%m-%dT%H:%M:%S"),

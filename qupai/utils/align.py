@@ -6,7 +6,7 @@ import math
 import numpy as np
 
 from .audio import find_low_energy_point, rms_envelope, to_mono
-from .log import LyricSwapError, get_logger
+from .log import QupaiError, get_logger
 
 logger = get_logger("align")
 

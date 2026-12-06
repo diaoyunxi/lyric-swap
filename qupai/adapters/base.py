@@ -46,7 +46,7 @@ class BaseAdapter(abc.ABC):
         raise AdapterError(
             f"{self.kind} 适配器不支持外部 f0 曲线注入",
             hint="换用支持显式 f0 条件的 SVC，并在 config 里声明 "
-                 "backends.svc.supports_external_f0: true；否则运行 `lyric-swap --config <cfg> lyric-edit` "
+                 "backends.svc.supports_external_f0: true；否则运行 `qupai --config <cfg> lyric-edit` "
                  "走歌词编辑旁路（原唱片段 + 新词 + 参考音色）一次完成",
         )
 

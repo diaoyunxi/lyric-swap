@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from .log import LyricSwapError, get_logger
+from .log import QupaiError, get_logger
 
 logger = get_logger("schema")
 HOP_S = 0.01
@@ -33,7 +33,7 @@ REQUIRED_FIELDS = {
 PRESERVED_FIELDS = ("idx", "line", "start", "end", "f0_hz", "vuv", "energy", "editable", "f0_suspect")
 
 
-class SlotFormatError(LyricSwapError):
+class SlotFormatError(QupaiError):
     pass
 
 
@@ -152,7 +152,7 @@ def assert_slot_count(line_id: int | str, n_slots: int, n_syllables: int, text: 
         raise SlotFormatError(
             f"第 {line_id} 句字数不匹配：原槽位 {n_slots} 个，新词音节 {n_syllables} 个"
             + (f"（新词：{text}）" if text else ""),
-            hint="改词必须保持每句字数相等；如需整句重写/跨语言/整首全改，请运行 `lyric-swap --config <cfg> lyric-edit` 走歌词编辑旁路，不要硬对齐",
+            hint="改词必须保持每句字数相等；如需整句重写/跨语言/整首全改，请运行 `qupai --config <cfg> lyric-edit` 走歌词编辑旁路，不要硬对齐",
         )
 
 
@@ -212,11 +212,11 @@ class ReviewBook:
 def read_json(path: str | Path) -> Any:
     p = Path(path)
     if not p.exists():
-        raise LyricSwapError(f"找不到 {p}", hint="先运行上游阶段生成该文件，或检查 config 的 work_dir")
+        raise QupaiError(f"找不到 {p}", hint="先运行上游阶段生成该文件，或检查 config 的 work_dir")
     try:
         return json.loads(p.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise LyricSwapError(f"{p} 不是合法 JSON：{exc}", hint="删除该文件后重跑对应阶段") from exc
+        raise QupaiError(f"{p} 不是合法 JSON：{exc}", hint="删除该文件后重跑对应阶段") from exc
 
 
 def write_json(path: str | Path, data: Any) -> None:

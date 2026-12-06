@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .log import LyricSwapError, get_logger
+from .log import QupaiError, get_logger
 
 SR = 44100
 logger = get_logger("audio")
@@ -19,10 +19,10 @@ def load_audio(path: str | Path, sr: int = SR, mono: bool = True) -> np.ndarray:
 
     path = Path(path)
     if not path.exists():
-        raise LyricSwapError(f"音频文件不存在：{path}", hint="检查 config 中的路径，或先运行上游阶段生成该文件")
+        raise QupaiError(f"音频文件不存在：{path}", hint="检查 config 中的路径，或先运行上游阶段生成该文件")
     data, file_sr = sf.read(str(path), always_2d=True, dtype="float64")
     if data.size == 0:
-        raise LyricSwapError(f"音频为空：{path}")
+        raise QupaiError(f"音频为空：{path}")
     if mono:
         data = data.mean(axis=1)
     if file_sr != sr:
@@ -39,7 +39,7 @@ def save_audio(path: str | Path, data: np.ndarray, sr: int = SR) -> None:
     if arr.ndim == 1:
         arr = arr[:, None]
     if arr.shape[1] not in (1, 2):
-        raise LyricSwapError(f"只支持单声道或立体声写出，当前 shape={arr.shape}")
+        raise QupaiError(f"只支持单声道或立体声写出，当前 shape={arr.shape}")
     sf.write(str(path), arr, sr, subtype="PCM_24")
 
 
@@ -96,7 +96,7 @@ def db(x: float) -> float:
 def check_no_clipping(x: np.ndarray, name: str = "audio", ceiling: float = 0.9999) -> None:
     p = peak(x)
     if p > ceiling:
-        raise LyricSwapError(
+        raise QupaiError(
             f"{name} 出现削波：峰值 {p:.4f} > {ceiling}",
             hint="上游分离/合成模型输出过载。请降低模型输出增益后重跑该阶段，不要用裁剪掩盖",
         )
@@ -306,7 +306,7 @@ def time_stretch_wsola(x: np.ndarray, rate: float, sr: int = SR,
 def time_stretch(x: np.ndarray, rate: float, sr: int = SR, method: str = "phase_vocoder") -> np.ndarray:
     rate = float(rate)
     if not (0.2 <= rate <= 5.0):
-        raise LyricSwapError(f"伸缩比 {rate:.3f} 超出合理范围 [0.2, 5.0]")
+        raise QupaiError(f"伸缩比 {rate:.3f} 超出合理范围 [0.2, 5.0]")
     if method == "wsola":
         return time_stretch_wsola(x, rate, sr)
     return time_stretch_phase_vocoder(x, rate, sr)

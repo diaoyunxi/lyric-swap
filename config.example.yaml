@@ -1,7 +1,7 @@
-# lyric-swap 配置示例
+# qupai（曲牌）配置示例
 # 说明：所有值都是类型示例，路径一律为 null，运行前请按注释填入你自己的路径。
 # 相对路径按本配置文件所在目录解析；work_dir 会自动创建。
-# 环境变量覆盖：LYRIC_SWAP__INPUT__SONG、LYRIC_SWAP__PARAMS__P6__MIX_RATIO 等（双下划线分层）。
+# 环境变量覆盖：QUPAI__INPUT__SONG、QUPAI__PARAMS__P6__MIX_RATIO 等（双下划线分层）。
 # CLI 覆盖：--song / --lyrics / --new-lyrics / --reference-voice / --model-dir / --work-dir，
 #          以及可重复的 --set key=value（如 --set params.p6.mix_ratio=0.1）。
 
@@ -73,7 +73,7 @@ params:
     player_timeout_s: 30.0      # float：播放器超时秒（1~300）
     auto_in_all: false          # bool：all 是否自动插入 TUI；默认 false（无人值守会报错，建议用 --tui）
   lyric_edit:                   # 歌词编辑旁路（跨语言 / 整首全改 / 字数不等）
-                                # 单独运行：`lyric-swap --config my.yaml lyric-edit`；不进 all，不经过 P2~P6
+                                # 单独运行：`qupai --config my.yaml lyric-edit`；不进 all，不经过 P2~P6
     mode: vocals                # str：vocals=模型只出人声、由本工具混音并保护伴奏；full_mix=模型直接出成品
     language: ""                # str：目标语言提示，原样透传给上游，不解析（如 "en" / "ja" / ""）
     whole_song: false           # bool：true 时忽略上游 segments，整条人声都用模型输出

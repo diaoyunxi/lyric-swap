@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from lyric_swap.utils.f0 import (build_curve_from_slots, postprocess_f0,
+from qupai.utils.f0 import (build_curve_from_slots, postprocess_f0,
                                  preview_signal)
 from tests.helpers import make_slots
 

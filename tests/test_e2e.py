@@ -6,8 +6,8 @@ import numpy as np
 import soundfile as sf
 import yaml
 
-from lyric_swap.config import load_config
-from lyric_swap.pipeline import run
+from qupai.config import load_config
+from qupai.pipeline import run
 
 SR = 44100
 

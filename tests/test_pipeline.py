@@ -3,9 +3,9 @@ from __future__ import annotations
 import numpy as np
 import soundfile as sf
 
-from lyric_swap.p3_lyrics import apply_new_lyrics
-from lyric_swap.p7_mix import mix_final
-from lyric_swap.utils.schema import SlotFormatError
+from qupai.p3_lyrics import apply_new_lyrics
+from qupai.p7_mix import mix_final
+from qupai.utils.schema import SlotFormatError
 from tests.helpers import make_slots, tone
 
 

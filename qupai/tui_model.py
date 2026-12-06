@@ -28,7 +28,7 @@ import numpy as np
 
 from .utils.audio import (check_no_clipping, fade, load_audio, pad_or_trim,
                           save_audio)
-from .utils.log import LyricSwapError, log_event
+from .utils.log import QupaiError, log_event
 from .utils.schema import group_by_line, read_json, write_json
 
 OFFSETS_FILE = "tui_offsets.json"
@@ -85,7 +85,7 @@ class TuiState:
                  coarse_factor: int = 5, max_offset_ms: float = 20.0,
                  offsets: dict[int, float] | None = None):
         if not rows:
-            raise LyricSwapError(
+            raise QupaiError(
                 "没有可微调的字", hint="先跑 P1~P5，并确认 changed_lines.json 非空")
         self.rows = list(rows)
         self.step_ms = float(step_ms)
@@ -97,7 +97,7 @@ class TuiState:
         self.cursor = 0
         problems = self.validate()
         if problems:
-            raise LyricSwapError("字级偏移校验失败：" + "; ".join(problems),
+            raise QupaiError("字级偏移校验失败：" + "; ".join(problems),
                                  hint="检查 tui_offsets.json 或放宽 params.tui.max_offset_ms")
 
     @property
@@ -179,30 +179,30 @@ class TuiState:
 def parse_offsets(data: Any, rows: list[CharRow], max_offset_ms: float) -> dict[int, float]:
     """tui_offsets.json → 规范化的 {idx: ms}；缺键/多键/超界都明确报错。"""
     if not isinstance(data, dict):
-        raise LyricSwapError("tui_offsets.json 顶层必须是对象", hint="删除该文件后重新运行 tui")
+        raise QupaiError("tui_offsets.json 顶层必须是对象", hint="删除该文件后重新运行 tui")
     if int(data.get("version", OFFSETS_VERSION)) != OFFSETS_VERSION:
-        raise LyricSwapError(
+        raise QupaiError(
             f"tui_offsets.json 版本 {data.get('version')} 不支持（期望 {OFFSETS_VERSION}）",
             hint="删除该文件后重新运行 tui，或按当前版本重建")
     raw = data.get("offsets")
     if not isinstance(raw, dict):
-        raise LyricSwapError("tui_offsets.json 缺 offsets 映射", hint="应为 {\"idx\": 毫秒} 对象")
+        raise QupaiError("tui_offsets.json 缺 offsets 映射", hint="应为 {\"idx\": 毫秒} 对象")
     out: dict[int, float] = {}
     for k, v in raw.items():
         try:
             idx = int(k)
         except (TypeError, ValueError) as exc:
-            raise LyricSwapError(f"tui_offsets.json 的键 {k!r} 不是整数 idx", hint="键用字符串形式的 idx") from exc
+            raise QupaiError(f"tui_offsets.json 的键 {k!r} 不是整数 idx", hint="键用字符串形式的 idx") from exc
         if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(float(v)):
-            raise LyricSwapError(f"idx={idx} 的偏移必须是有限数值，实际 {v!r}", hint="单位毫秒")
+            raise QupaiError(f"idx={idx} 的偏移必须是有限数值，实际 {v!r}", hint="单位毫秒")
         if abs(float(v)) > max_offset_ms + 1e-9:
-            raise LyricSwapError(
+            raise QupaiError(
                 f"idx={idx} 偏移 {v}ms 超出 ±{max_offset_ms:g}ms",
                 hint="改小偏移，或把 params.tui.max_offset_ms 调大（仍受 30ms 契约限制）")
         out[idx] = float(v)
     expected = {r.idx for r in rows}
     if set(out) != expected:
-        raise LyricSwapError(
+        raise QupaiError(
             f"tui_offsets.json 的 idx 与当前改写字不一致：多出 {sorted(set(out)-expected)}、"
             f"缺少 {sorted(expected-set(out))}",
             hint="上游 P3/P5 产物变了，删除 tui_offsets.json 后重新运行 tui")
@@ -324,7 +324,7 @@ class TuiSession:
     def render_current_line(self) -> tuple[np.ndarray, list[dict], float]:
         line = self.grouped().get(int(self.state.current.line), [])
         if not line:
-            raise LyricSwapError(f"找不到第 {self.state.current.line} 句的槽位", hint="重跑 P2/P3")
+            raise QupaiError(f"找不到第 {self.state.current.line} 句的槽位", hint="重跑 P2/P3")
         audio = render_line(self.baseline(), line, self.state.offsets, self.sr,
                             fade_ms=self.preview_fade_ms,
                             max_offset_ms=self.max_offset_ms)
@@ -402,7 +402,7 @@ class TuiSession:
     def save(self) -> dict:
         problems = self.state.validate()
         if problems:
-            raise LyricSwapError("保存失败：" + "; ".join(problems),
+            raise QupaiError("保存失败：" + "; ".join(problems),
                                  hint="用 r / R 复位超界偏移后重试，不要强行写盘")
         base = self.baseline()
         rendered = render_aligned(base, self.slots, self.changed_lines,
@@ -410,7 +410,7 @@ class TuiSession:
                                   fade_ms=self.preview_fade_ms,
                                   max_offset_ms=self.max_offset_ms)
         if len(rendered) != len(base):
-            raise LyricSwapError(
+            raise QupaiError(
                 f"重绘后长度 {len(rendered)} 与原基线 {len(base)} 不一致",
                 hint="这是内部错误；重跑 P5 生成新的 aligned_dry.p5.wav")
         check_no_clipping(rendered, "aligned_dry(TUI)")

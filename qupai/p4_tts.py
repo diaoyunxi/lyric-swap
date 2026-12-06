@@ -16,7 +16,7 @@ from .adapters.registry import build_adapter
 from .p2_slots import _align_chunk
 from .runtime import Context
 from .utils.audio import fade, load_audio, pad_or_trim, peak, resample, save_audio
-from .utils.log import LyricSwapError, stage_timer
+from .utils.log import QupaiError, stage_timer
 from .utils.schema import group_by_line, read_json, write_json
 
 STAGE = "p4"
@@ -126,7 +126,7 @@ def run(ctx: Context) -> dict:
                 ctx.logger.info("TTS 第 %d 句（第 %d 次）：%s", lid, attempt, text)
                 result = tts.run(inputs, params)
                 if not out_wav.exists():
-                    raise LyricSwapError(f"TTS 未生成 {out_wav}", hint="检查 adapter 的 out_wav 参数")
+                    raise QupaiError(f"TTS 未生成 {out_wav}", hint="检查 adapter 的 out_wav 参数")
                 audio = load_audio(out_wav, sr=sr, mono=True)
                 dur = len(audio) / sr
                 dev = abs(dur - target_s) / max(target_s, 1e-6)
@@ -134,7 +134,7 @@ def run(ctx: Context) -> dict:
                     break
                 ctx.logger.warning("第 %d 句时长偏差 %.1f%%（TTS %.3fs / 槽位 %.3fs）", lid, dev * 100, dur, target_s)
                 if attempt == max_attempts:
-                    raise LyricSwapError(
+                    raise QupaiError(
                         f"第 {lid} 句合成时长偏差 {dev*100:.1f}% 超过 {tol*100:.0f}%，已重试 {max_attempts} 次",
                         hint="换更稳的 TTS，或把 params.p4.duration_tolerance 放宽后重跑；不要靠拉伸掩盖语义错误",
                     )
@@ -145,7 +145,7 @@ def run(ctx: Context) -> dict:
                     align = build_adapter(ctx.cfg, "align", work)
                 chars = _align_chunk(align, out_wav, [s["char"] for s in line_slots], sr, work, f"tts_{lid}")
             if len(chars) != len(line_slots):
-                raise LyricSwapError(
+                raise QupaiError(
                     f"第 {lid} 句 TTS 字级时间戳数量 {len(chars)} 与槽位 {len(line_slots)} 不一致",
                     hint="让 TTS adapter 返回 chars，或确保对齐 adapter 能处理该句",
                 )
