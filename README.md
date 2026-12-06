@@ -61,8 +61,17 @@ lyric-swap --config my.yaml p2 --skip      # 已有产物则复用
 lyric-swap --config my.yaml p3
 lyric-swap --config my.yaml p4
 lyric-swap --config my.yaml p5
+lyric-swap --config my.yaml tui       # 可选：交互式微调每个字的位置（需要 TTY）
 lyric-swap --config my.yaml p6
 lyric-swap --config my.yaml p7
+```
+
+`all` 默认**不**进入交互界面（无人值守/CI 会被 TTY 卡住）。要插在 P5 之后：
+
+```bash
+lyric-swap --config my.yaml --all --tui
+# 或 config 里设 params.tui.auto_in_all: true
+# 重跑且不想再进界面：加 --skip 复用 work/tui_offsets.json
 ```
 
 配置覆盖优先级：`--config` 文件 < 环境变量 < CLI 参数。
@@ -75,6 +84,75 @@ lyric-swap --config my.yaml p7
 lyric-swap --config my.yaml --song /data/a.wav --new-lyrics /data/new.txt all
 lyric-swap --config my.yaml --set params.p6.mix_ratio=0.2 p6
 ```
+
+## 交互式字级微调（TUI）
+
+位置：**P5 切好字之后、P6 注入原曲 f0 之前**。此时 `aligned_dry.wav` 已经是按字切分、
+伸缩、锁时过的**念白干声**（不是唱），正好是人工微调每个字读音位置的时机；再往后的 SVC
+会把原曲旋律压上去，改位置就晚了。
+
+```bash
+lyric-swap --config my.yaml tui          # 单独运行，需先跑完 P5
+lyric-swap --config my.yaml --all --tui  # 全链路，在 P5 后自动插入
+```
+
+界面（curses，标准库，无新增依赖）：
+
+```
+lyric-swap · 字级位置微调（P5 之后 / SVC 之前）
+ #  idx 句 字  拼音    名义start   end      偏移   实际start
+>1   3  2  你  ni3      1.200   1.550   +10.0ms   1.210
+ 2   4  2  好  hao3     1.550   1.900    +0.0ms   1.550
+ 3   5  2  吗  ma5      1.900   2.250    -5.0ms   1.895
+状态：就绪。左右键移动当前字，空格试听，s 保存。
+↑↓选字  ←→移动(±step)  [ ]粗调  Space试听当前字  L试听整句
+r复位当前  R全部复位  s保存并继续  q放弃  ?帮助
+```
+
+| 按键 | 作用 |
+| --- | --- |
+| `↑` `↓`（或 `k` `j`） | 选中上一个 / 下一个字 |
+| `←` `→`（或 `h` `l`） | 把当前字的**读音**前后挪一步（`→` 变晚、`←` 变早） |
+| `Shift+←/→`、`[` `]` | 粗调（步长 = `step_ms × coarse_factor`） |
+| `Space` / `p` | 试听当前字片段（带 `preview_context_ms` 上下文） |
+| `L` | 试听当前整句 |
+| `r` / `R` | 复位当前字 / 全部字为 0ms |
+| `s` | 保存并继续下游阶段 |
+| `q` | 放弃（需再按一次确认），**不写任何产物、非 0 退出** |
+
+**试听**：片段写到 `work/tui/preview_char_<idx>.wav` / `preview_line_<句id>.wav`。
+自动播放要在 config 里填播放器命令模板，例如：
+
+```yaml
+params:
+  tui:
+    audio_player: "ffplay -nodisp -autoexit {file}"   # 必须含 {file}
+```
+
+可用占位：`{file}` `{sr}` `{start}` `{end}` `{duration}`；模板用 `shlex.split` 解析后按
+单元素替换，不做 shell 二次解释。留空/`null` 时**仍会写出试听 WAV**，只是不自动播放，
+界面状态栏会提示文件路径。播放器失败时原样显示上游 stderr，编辑不受影响。
+
+**保存做了什么**（不是只改元数据）：
+
+1. 从 `work/aligned_dry.p5.wav`（P5 原始基线）重算，避免多次编辑把偏移层层叠加；
+2. **槽位区间 `[start, end]` 保持不动**，改的是从基线里取哪一段音频：第 i 个字取
+   `baseline[start-off, end-off]` 放回自己的槽位。于是听感上读音前后移动，但相邻字
+   永远不会互相压进对方区间、不会把响亮字尾在重叠处归一化衰减掉；相邻槽位只在
+   5ms 淡化窗内交叠，用与 P5 同构的等幅交叉淡化；**未改句子区间逐样本保持不变**；
+3. 校验偏移上限、长度、44.1 kHz、无削波后写回 `aligned_dry.wav`；
+4. 写 `work/tui_offsets.json`（版本 + 步长 + 每字偏移），在
+   `align_boundaries.json` 增加 `tui_shift_ms`（`realized_*` 与 `error_ms` 保持 P5 原值，
+   因为槽位边界没动），并让 `aligned_manifest.json` 指向这两个文件。
+
+**不变量**：TUI **不碰** `slots.json` / `slots_new.json` 的时间与 `f0_hz`；P6 仍按
+`slots_new.json` 注入原曲旋律，绝不会用 TTS 语气覆盖。因为槽位边界本身不移动，
+字级边界误差天然保持 P5 原值；偏移上限默认 ±20ms，加上 P5 切口 ±5ms 仍小于 30ms
+契约，`validate` 会拒绝更大的配置。
+
+**无人值守**：`tui` 需要 stdin/stdout 都是 TTY；CI / 管道里会明确报错并提示用
+`--skip` 复用 `tui_offsets.json`，或不带 `--tui` 直接 `all`。`all` 未插入 TUI 时也会在
+结尾打印一行提示，不会静默略过这个能力。
 
 ## 输入格式
 
@@ -102,6 +180,9 @@ lyric-swap --config my.yaml --set params.p6.mix_ratio=0.2 p6
 | `changed_lines.json` | 被改写的句 id 列表 |
 | `tts_dry.wav` / `tts_manifest.json` | 逐句 TTS 干声与字级时间戳 |
 | `aligned_dry.wav` / `aligned_manifest.json` | 切字、伸缩、DTW 锁时后的念白（不是唱） |
+| `aligned_dry.p5.wav` | P5 原始基线；TUI 每次编辑都从它重算，避免偏移叠加 |
+| `tui_offsets.json` | TUI 保存的每字读音偏移（毫秒），`--skip` 可复用 |
+| `work/tui/preview_char_*.wav` / `preview_line_*.wav` | TUI 试听片段（当前字 / 当前句） |
 | `vocals_new.wav` | P6 注入原曲 f0 后的新唱段（仅改词区间有内容） |
 | `final.wav` | 最终 44.1k 立体声成品 |
 | `ab_compare.wav` | 改词区间内原唱 ↔ 新唱交替，便于验收 |
@@ -155,6 +236,14 @@ lyric-swap --config my.yaml --set params.p6.mix_ratio=0.2 p6
 | `p6.mix_ratio` | float | 0.0 | 特征检索混合比，0~1 |
 | `p6.chunk_s` | float | 20 | SVC 分片长度 |
 | `p6.crossfade_ms` | float | 12 | 分片拼接淡化（0~50ms，已接线生效） |
+| `tui.step_ms` | float | 5 | 左右键单步偏移毫秒（1~20） |
+| `tui.coarse_factor` | int | 5 | 粗调倍率（2~10） |
+| `tui.max_offset_ms` | float | 20 | 单字读音偏移上限毫秒（1~20） |
+| `tui.preview_context_ms` | float | 80 | 试听当前字时的前后上下文（0~500ms） |
+| `tui.preview_fade_ms` | float | 5 | 试听片段与重绘接缝淡化（1~20ms） |
+| `tui.audio_player` | str | 空 | 试听播放器命令模板，必须含 `{file}`；留空只写 WAV 不自动播放 |
+| `tui.player_timeout_s` | float | 30 | 播放器超时秒（1~300） |
+| `tui.auto_in_all` | bool | false | `all` 是否自动插入 TUI（默认否，建议用 `--tui`） |
 | `p7.vocal_gain` | float | 1.2 | 人声增益 |
 | `p7.lufs` / `true_peak` / `lra` | float | -16 / -1.5 / 11 | 伴奏响度目标 |
 | `p7.fade_ms` | float | 20 | 句边界淡化 |
@@ -356,7 +445,8 @@ python -m pytest -q
 5. 未改句区间与 `vocals.wav` 逐样本一致；
 6. final.wav 等长、无削波、44.1k；
 7. 配置缺项/类型错/路径不存在时报错可读；
-8. 另有一条 P1→P7 的端到端冒烟测试（假后端，仅验证接线）。
+8. TUI：偏移钳制/复位、序列化校验、渲染确实移动音频、保存不叠加、未改句逐样本一致、无 TTY 报错；
+9. 另有一条 P1→P7 的端到端冒烟测试（假后端，仅验证接线）。
 
 ## 本次加固（相对初版）
 

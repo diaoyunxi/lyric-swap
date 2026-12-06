@@ -62,6 +62,15 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
     "params.p6.chunk_s": ("float", False, 20.0, "SVC 分片长度秒（float）"),
     "params.p6.crossfade_ms": ("float", False, 12.0, "SVC 分片拼接淡化毫秒（float，0~50；已接线生效）"),
 
+    "params.tui.step_ms": ("float", False, 5.0, "TUI 左右键单步偏移毫秒（float，1~20）"),
+    "params.tui.coarse_factor": ("int", False, 5, "TUI 粗调倍率（int，2~10；粗调步长=step*factor）"),
+    "params.tui.max_offset_ms": ("float", False, 20.0, "TUI 单字读音偏移上限毫秒（float，1~20；受 30ms 字边界契约约束）"),
+    "params.tui.preview_context_ms": ("float", False, 80.0, "TUI 试听当前字时前后各带多少毫秒上下文（float，0~500）"),
+    "params.tui.preview_fade_ms": ("float", False, 5.0, "TUI 试听片段与重绘接缝淡化毫秒（float，1~20）"),
+    "params.tui.audio_player": ("str", False, "", "TUI 试听播放器命令模板（str，含 {file}；可用 {sr} {start} {end} {duration}；留空则只写 WAV 不自动播放）"),
+    "params.tui.player_timeout_s": ("float", False, 30.0, "TUI 试听播放器超时秒（float，1~300）"),
+    "params.tui.auto_in_all": ("bool", False, False, "all 是否自动插入交互式 TUI（bool，默认 false；无人值守会报错，建议用 --tui 显式开启）"),
+
     "params.p7.vocal_gain": ("float", False, 1.2, "人声增益（float）"),
     "params.p7.lufs": ("float", False, -16.0, "伴奏目标响度 LUFS（float）"),
     "params.p7.true_peak": ("float", False, -1.5, "真峰值上限 dBTP（float）"),

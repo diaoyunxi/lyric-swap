@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import importlib.util
+import re
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -133,6 +135,12 @@ def _check_invariants(resolved: dict, flat: dict, problems: list[str]) -> None:
         ("params.p4.speech_confidence", 0.0, 1.0, "说话判定置信度 0–1"),
         ("params.p4.speech_f0_hz", 50.0, 1000.0, "说话判定中位 f0 上限 50–1000Hz"),
         ("params.p4.speech_max_stable_s", 0.1, 5.0, "说话判定最长稳定音 0.1–5s"),
+        ("params.tui.step_ms", 1.0, 20.0, "TUI 单步偏移 1–20ms"),
+        ("params.tui.coarse_factor", 2.0, 10.0, "TUI 粗调倍率 2–10"),
+        ("params.tui.max_offset_ms", 1.0, 20.0, "TUI 取样偏移上限 1–20ms（切口 ±5ms 后仍须 <30ms 契约）"),
+        ("params.tui.preview_context_ms", 0.0, 500.0, "TUI 试听上下文 0–500ms"),
+        ("params.tui.preview_fade_ms", 1.0, 20.0, "TUI 试听淡化 1–20ms"),
+        ("params.tui.player_timeout_s", 1.0, 300.0, "TUI 播放器超时 1–300s"),
     )
     for key, lo, hi, why in ranges:
         v = _num(resolved, key, (lo + hi) / 2.0)
@@ -165,6 +173,48 @@ def _check_reverb_taps(resolved: dict, problems: list[str]) -> None:
                 f"取值范围错误：params.p7.reverb_taps[{i}] = [{delay_ms}, {gain}] 不在 "
                 "0<延迟<=1000ms、0<=增益<=1；应以 config/params.p7.reverb_taps 提供合法抽头"
             )
+
+
+def _check_tui(resolved: dict, problems: list[str]) -> None:
+    """TUI 试听播放器模板：填了就必须是安全的 shlex 命令且含 {file}。"""
+    step = _num(resolved, "params.tui.step_ms", 5.0)
+    max_off = _num(resolved, "params.tui.max_offset_ms", 20.0)
+    coarse = _num(resolved, "params.tui.coarse_factor", 5.0)
+    if step > max_off:
+        problems.append(
+            f"取值范围错误：params.tui.step_ms={step} 大于 max_offset_ms={max_off}；"
+            "单步就会顶到上限，应把 step 调小或把 max_offset_ms 调大"
+        )
+    if step * coarse > max_off * 10:
+        problems.append(
+            f"取值范围错误：粗调步长 {step*coarse:g}ms 过大（step={step}, coarse={coarse}）；"
+            "粗调一次不应超过 10 倍偏移上限"
+        )
+    template = str(resolved.get("params.tui.audio_player", "") or "")
+    if not template:
+        return  # 留空合法：只写 work/tui/*.wav，不自动播放
+    try:
+        tokens = shlex.split(template)
+    except ValueError as exc:
+        problems.append(f"tui.audio_player 不是合法命令模板：{exc}；应以 shlex 可解析的字符串提供")
+        return
+    if not tokens:
+        problems.append("tui.audio_player 解析后为空；应以含 {file} 的命令模板提供，或留空")
+        return
+    allowed = {"file", "sr", "start", "end", "duration"}
+    ph = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+    used = {m.group(1) for tok in tokens for m in ph.finditer(tok)}
+    unknown = sorted(used - allowed)
+    if unknown:
+        problems.append(
+            f"tui.audio_player 含未知占位 {unknown}；可用占位：{sorted(allowed)}。"
+            "应以 config/params.tui.audio_player 改正"
+        )
+    if "file" not in used:
+        problems.append(
+            "tui.audio_player 必须包含 {file} 占位，否则播放器拿不到试听片段路径；"
+            "例如 ffplay -nodisp -autoexit {file}"
+        )
 
 
 def _check_tts(resolved: dict, flat: dict, problems: list[str]) -> None:
@@ -235,6 +285,7 @@ def validate_hard_constraints(data: dict, resolved: dict, flat: dict, base_dir: 
     _check_weights(data, flat, base_dir, problems)
     _check_invariants(resolved, flat, problems)
     _check_reverb_taps(resolved, problems)
+    _check_tui(resolved, problems)
     _check_tts(resolved, flat, problems)
     _check_svc(resolved, flat, problems)
     _check_command_placeholders(resolved, problems)

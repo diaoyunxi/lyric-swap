@@ -18,7 +18,8 @@ ARTIFACTS: dict[str, tuple[str, ...]] = {
     "p2": ("slots.json", "review.json", "slots_preview.wav"),
     "p3": ("slots_new.json", "changed_lines.json"),
     "p4": ("tts_dry.wav", "tts_manifest.json"),
-    "p5": ("aligned_dry.wav", "aligned_manifest.json", "align_boundaries.json"),
+    "p5": ("aligned_dry.wav", "aligned_dry.p5.wav", "aligned_manifest.json", "align_boundaries.json"),
+    "tui": ("tui_offsets.json", "aligned_dry.wav"),
     "p6": ("vocals_new.wav",),
     "p7": ("final.wav", "ab_compare.wav"),
 }
@@ -37,7 +38,7 @@ def validate_stage_artifacts(stage: str, work: str | Path, cfg: Any) -> list[str
             if name.endswith(".wav"):
                 _check_wav(p, sr, name, problems)
             elif name.endswith(".json"):
-                _check_json(work, name, p, problems)
+                _check_json(work, name, p, problems, cfg)
         except Exception as exc:  # noqa: BLE001
             problems.append(f"{stage}:{name} 无法读取（{exc}）；应删除该产物后重跑该阶段")
     if stage == "p7":
@@ -62,7 +63,8 @@ def _check_wav(p: Path, sr: int, name: str, problems: list[str]) -> None:
             problems.append(f"{name} 存在削波；应降低人声增益后重跑 P7")
 
 
-def _check_json(work: Path, name: str, p: Path, problems: list[str]) -> None:
+def _check_json(work: Path, name: str, p: Path, problems: list[str],
+                cfg: Any | None = None) -> None:
     data = json.loads(p.read_text(encoding="utf-8"))
     if name in ("slots.json", "slots_new.json"):
         try:
@@ -82,6 +84,19 @@ def _check_json(work: Path, name: str, p: Path, problems: list[str]) -> None:
             problems.append(f"review.json 结构校验失败：{exc}")
     if name == "changed_lines.json" and not isinstance(data, list):
         problems.append("changed_lines.json 必须是句 id 数组")
+    if name == "tui_offsets.json":
+        try:
+            from ..tui_model import parse_offsets, rows_from_slots
+
+            slots = json.loads((work / "slots_new.json").read_text(encoding="utf-8")) \
+                if (work / "slots_new.json").exists() else []
+            changed = json.loads((work / "changed_lines.json").read_text(encoding="utf-8")) \
+                if (work / "changed_lines.json").exists() else []
+            if slots and changed:
+                max_off = float(cfg.get("params.tui.max_offset_ms", 20.0)) if cfg is not None else 20.0
+                parse_offsets(data, rows_from_slots(slots, changed), max_off)
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"tui_offsets.json 校验失败：{exc}；应删除后重新运行 tui")
 
 
 def _check_final(work: Path, sr: int, problems: list[str]) -> None:

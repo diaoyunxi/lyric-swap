@@ -157,6 +157,8 @@ def run(ctx: Context) -> dict:
             )
         write_json(boundaries_p, boundaries)
         save_audio(out_p, aligned, sr)
+        # 原始基线：TUI 每次编辑都从它重算，避免多次保存把偏移层层叠加。
+        save_audio(work / "aligned_dry.p5.wav", aligned, sr)
         write_json(align_manifest_p, {
             "lines": {str(k): v for k, v in manifest.get("lines", {}).items() if k in {str(x) for x in changed}},
             "slot_boundaries": {str(s["idx"]): [s["start"], s["end"]] for s in slots_new},

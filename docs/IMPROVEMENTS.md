@@ -74,3 +74,40 @@ lyric-swap --config config.example.yaml validate   # 应列出所有待填项，
 **仍然写死且合理的**：`sr=44100`（等长/逐样本契约）、`hop_s=0.01`（slots 帧数契约）、`440.0`（A4 半音换算基准）、`builtin` 自相关 `fmin=55/fmax=1100`（兜底搜索范围）。这些是度量衡，不是歌曲音高；旋律 f0 始终来自运行时提取的 `slots.json`。`220Hz` 现在只是 `speech_f0_hz` 的默认值，端到端测试里的 `220+20*i` 仍是假数据。
 
 新增测试 `test_no_phantom_config_keys` 会扫描 KEYSPEC 与代码里的配置读取调用，任何「声明了但没接线」的键都会让 CI 失败。
+
+## 六、P5 之后的交互式字级微调（TUI）
+
+需求是「TTS 朗读生成完、字已经切好、准备拼进原曲前，能选每个字的位置、左右键移动、
+试听片段、最后保存」。实现为一个**可选交互阶段** `tui`，位置固定在 P5 与 P6 之间。
+
+**为什么不放进默认 `all`**：curses 需要 TTY，无人值守/CI 会被卡住。所以 `all` 默认不插入，
+必须显式 `--tui` 或 `params.tui.auto_in_all: true`；未插入时 `all` 结尾会打印一行可执行提示，
+不算静默跳过。重跑时用 `--skip` 复用 `work/tui_offsets.json` 即可不进界面。
+
+**分层**：`tui_model.py` 是纯逻辑（状态机 + DSP 渲染 + 落盘），`p5_tui.py` 只负责 curses
+显示与按键。这样无 TTY 也能通过 `ctx.extra["tui_driver"]` 注入脚本化驱动做自检，不需要
+真的弹终端，也符合「测试不依赖权重/终端」的要求。
+
+**保存不是改元数据**：从 P5 新增的 `aligned_dry.p5.wav` 原始基线重算。**槽位区间
+`[start, end]` 保持不动**，改的是从基线里取哪一段音频——第 i 个字取
+`baseline[start-off, end-off]` 放回自己的槽位。这样听感上读音前后移动，但相邻字永远
+不会互相压进对方区间，也不会像「整段平移 + 相加归一化」那样把响亮字尾在重叠处衰减掉；
+相邻槽位只在 5ms 淡化窗内交叠，用与 P5 同构的等幅交叉淡化。写回 `aligned_dry.wav`，
+每次编辑都从基线重算，避免多次保存把偏移层层叠加。未改句子区间逐样本不变。
+
+**核心不变量保护**：
+- 不碰 `slots.json` / `slots_new.json` 的时间与 `f0_hz`，P6 仍按原曲曲线注入旋律；
+- 因为槽位边界本身不移动，字级边界误差天然保持 P5 原值；偏移上限默认 ±20ms，
+  加上 P5 切口 ±5ms 仍小于 30ms 契约，`validate` 拒绝更大配置；
+- 保存前校验偏移集合与改写字**完全相等**（不增删字）、长度不变、44.1k、无削波；
+- `q` 放弃不写任何产物并以非 0 退出，不伪装成功。
+
+**新增配置键（8 个，均已接线）**：`tui.step_ms` / `coarse_factor` / `max_offset_ms` /
+`preview_context_ms` / `preview_fade_ms` / `audio_player` / `player_timeout_s` /
+`auto_in_all`。播放器命令由运行时提供且必须含 `{file}`，不臆造任何第三方播放器参数。
+
+**新增产物**：`aligned_dry.p5.wav`、`tui_offsets.json`、`work/tui/preview_*.wav`；
+`align_boundaries.json` 增加 `tui_shift_ms`（`realized_*` / `error_ms` 保持 P5 原值，
+因为槽位边界没动）。`reuse.ARTIFACTS` 登记 `tui`，`--skip` 复用前会校验偏移文件与
+`changed_lines.json` 一致；校验函数 `_check_json` 必须收到 `cfg` 才能按配置上限核对偏移，
+这里补过一次 `NameError` 防回归测试。

@@ -24,6 +24,13 @@ class LyricSwapError(RuntimeError):
         self.code = code
 
 
+class StageCancelled(LyricSwapError):
+    """交互式阶段被用户主动放弃；不算内部错误，但必须非 0 退出且不写产物。"""
+
+    def __init__(self, message: str, hint: str | None = None):
+        super().__init__(message, hint=hint, code=4)
+
+
 class AdapterError(LyricSwapError):
     """外部模型适配层错误，保留上游 stdout/stderr。"""
 

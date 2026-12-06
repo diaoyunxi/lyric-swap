@@ -58,6 +58,16 @@ params:
     mix_ratio: 0.0              # float，0~1：特征检索混合比例；越大越像参考音色、咬字越糊（建议 0~0.3）
     chunk_s: 20.0               # float：SVC 分片长度
     crossfade_ms: 12.0          # float：分片拼接淡化毫秒（0~50，已接线生效）
+  tui:                          # 交互式字级位置微调（P5 之后 / P6 之前）
+    step_ms: 5.0                # float：左右键单步偏移毫秒（1~20）
+    coarse_factor: 5            # int：粗调倍率（2~10，按 [ / ] 或 Shift+左右）
+    max_offset_ms: 20.0         # float：单字读音偏移上限（1~20；切口 ±5ms 后仍须 <30ms 契约）
+    preview_context_ms: 80.0    # float：试听当前字时前后各带多少毫秒上下文
+    preview_fade_ms: 5.0        # float：试听片段与重绘接缝淡化（1~20）
+    audio_player: null          # str：试听播放器命令模板，必须含 {file}；还可用 {sr} {start} {end} {duration}
+                                #      例：ffplay -nodisp -autoexit {file}（留 null 则只写 work/tui/*.wav，不自动播放）
+    player_timeout_s: 30.0      # float：播放器超时秒（1~300）
+    auto_in_all: false          # bool：all 是否自动插入 TUI；默认 false（无人值守会报错，建议用 --tui）
   p7:
     vocal_gain: 1.2             # float：人声增益
     lufs: -16.0                 # float：伴奏目标响度

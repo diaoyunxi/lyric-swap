@@ -16,6 +16,7 @@ STAGE_HELP = {
     "p3": "新词适配，生成 slots_new.json",
     "p4": "逐句合成 TTS 干声",
     "p5": "切字、伸缩、DTW 锁时，生成 aligned_dry.wav",
+    "tui": "字级位置微调（交互式，P5 后 / P6 前；左右键移动、试听、保存）",
     "p6": "SVC 注入原曲 f0，生成 vocals_new.wav",
     "p7": "局部替换、混音与 A/B 试听",
     "all": "顺序运行 P1~P7",
@@ -41,6 +42,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="YAML 配置文件路径（也可用环境变量 LYRIC_SWAP_CONFIG）")
     parser.add_argument("--version", action="version", version=f"lyric-swap {__version__}")
     parser.add_argument("--all", action="store_true", dest="run_all", help="运行全部阶段")
+    parser.add_argument("--tui", action="store_true",
+                        help="在 all 的 P5 之后插入交互式字级微调（需要 TTY；默认不插入）")
     parser.add_argument("--skip", action="store_true", help="复用已有产物（内容校验通过后）")
     parser.add_argument("--force", action="store_true", help="覆盖已有产物")
     parser.add_argument("--log-level", default=None, help="DEBUG/INFO/WARNING/ERROR")
@@ -54,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="覆盖任意配置键，可重复")
 
     sub = parser.add_subparsers(dest="stage", metavar="<stage>")
-    for name, _module in STAGES:
+    for name in list(dict(STAGES)) + ["tui"]:
         p = sub.add_parser(name, help=STAGE_HELP.get(name, ""))
         # SUPPRESS：子命令未显式给出时不要覆盖主解析器的全局 --skip/--force
         p.add_argument("--skip", action="store_true", default=argparse.SUPPRESS)
@@ -115,10 +118,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     all_stages = stage == "all"
+    insert_tui = bool(getattr(args, "tui", False) or cfg.get("params.tui.auto_in_all", False))
     try:
         results = run(cfg, stage=None if all_stages else stage, all_stages=all_stages,
                       skip=bool(getattr(args, "skip", False)),
-                      force=bool(getattr(args, "force", False)))
+                      force=bool(getattr(args, "force", False)),
+                      insert_tui=insert_tui)
     except AdapterError as exc:
         if exc.stderr:
             print(exc.stderr, file=sys.stderr)
@@ -138,6 +143,9 @@ def main(argv: list[str] | None = None) -> int:
     print("完成：")
     for k, v in results.items():
         print(f"  {k}: {v}")
+    if all_stages and not insert_tui:
+        print("提示：如需人工微调每个字的位置，运行 "
+              f"`lyric-swap --config {args.config} tui`（或在 all 加 --tui）")
     return 0
 
 

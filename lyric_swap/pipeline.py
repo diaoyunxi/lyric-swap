@@ -14,12 +14,19 @@ from .utils.schema import read_json, write_json
 STAGES = [("p1", "p1_separate"), ("p2", "p2_slots"), ("p3", "p3_lyrics"),
           ("p4", "p4_tts"), ("p5", "p5_align"), ("p6", "p6_svc"), ("p7", "p7_mix")]
 
+# 交互式阶段不进默认 all：无人值守/CI 会被 TTY 卡住，必须显式 --tui 或 config 开启。
+# 位置固定在 P5（切好字）之后、P6（SVC 注入 f0）之前。
+INTERACTIVE_STAGES = ("tui",)
+EXTRA_STAGES = {"tui": "p5_tui"}
+STAGE_MODULES = {**dict(STAGES), **EXTRA_STAGES}
+
 NEXT_STEP = {
     "p1": "分离失败：检查 backends.separate 的命令/模块、模型目录与显存；确认输出等长双轨",
     "p2": "槽位表失败：先看 review.json；f0 八度乱跳可重提 vocals_dry 或人工修 slots.json",
     "p3": "新词失败：保持每句字数相等；整句重写/跨语言请改用歌词编辑模型",
     "p4": "TTS 失败：确认参考音频与逐句合成接口；时长偏差大时换更稳的 TTS",
     "p5": "切字失败：查看伸缩比与 TTS 字级时间戳；必要时改词或让 P4 按目标时长重合成",
+    "tui": "字级微调失败：确认已跑完 P5；需要终端 TTY（或用 --skip 复用 tui_offsets.json）；放弃编辑不会写产物",
     "p6": "SVC 失败：确认已关闭自动 f0 预测、key=0，且 adapter 真正实现了外部 f0 注入",
     "p7": "混音失败：检查两条人声长度、伴奏响度与句边界参数",
 }
@@ -52,7 +59,10 @@ def enrich_error(stage: str, exc: LyricSwapError) -> LyricSwapError:
 def run_one(cfg: Config, name: str, skip: bool = False, force: bool = False) -> dict:
     logger = get_logger(name)
     ctx = Context(cfg=cfg, work=cfg.work_dir, logger=logger, skip=skip, force=force)
-    module = importlib.import_module(f".{dict(STAGES)[name]}", __package__)
+    if name not in STAGE_MODULES:
+        raise LyricSwapError(f"未知阶段 {name!r}",
+                             hint=f"可用阶段：{', '.join(STAGE_MODULES)} / all / validate")
+    module = importlib.import_module(f".{STAGE_MODULES[name]}", __package__)
     return module.run(ctx)
 
 
@@ -69,12 +79,17 @@ def _load_state(work: Path) -> dict:
 
 
 def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
-        skip: bool = False, force: bool = False) -> dict:
+        skip: bool = False, force: bool = False, insert_tui: bool = False) -> dict:
     work = cfg.work_dir
     work.mkdir(parents=True, exist_ok=True)
     set_event_log_dir(work)
     state = _load_state(work)
-    names = [n for n, _ in STAGES] if all_stages else [stage] if stage else []
+    if all_stages:
+        names = [n for n, _ in STAGES]
+        if insert_tui:
+            names.insert(names.index("p5") + 1, "tui")
+    else:
+        names = [stage] if stage else []
     if not names:
         raise LyricSwapError("没有指定阶段", hint="使用 lyric-swap --config <cfg> p1 ... 或 all")
     results = {}
