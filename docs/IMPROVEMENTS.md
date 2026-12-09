@@ -163,3 +163,40 @@ text/schema 的跨语言拒绝、P6 缺外部 f0、base adapter 的替代建议�
 
 README 新增「跨语言 / 整首全改：歌词编辑旁路」专章，含完整配置示例、占位符表、
 两种 mode、segments 格式、产物表与四条「别当成等价替代」的差异说明。
+
+---
+
+## 第八节：通用质量保障（真实歌曲实跑后的框架层修复）
+
+在一首 239 s 的真实立体声歌曲上，用「分离/对齐/f0 全无权重、TTS 为无权重朗读、
+SVC 为复制后端」跑通 P1–P7 后，工程契约全过但音乐结果失真：263 字被均分到
+1.44–238 s（真实首句约 24 s 才进）、261/263 槽位 `f0_suspect`、注入曲线中位
+525/584 Hz、改词段仍是念白、音色未换。逐条定位后确认**没有一条是那首歌的特例**，
+于是改框架，不针对歌曲写任何偏移或时间常量。
+
+**根因与修复**
+
+| 现象 | 根因 | 通用修复 |
+| --- | --- | --- |
+| 时间轴整体错位 | `energy_align_chars` 把字均分到 `[voiced[0], voiced[-1]]`，前奏/间奏全算进去 | 新增 `detect_vocal_regions`（双阈值 + 形态学合并）与 `align_chars_in_regions`（压缩时间轴），`work/vocal_regions.json` 可审计；`input.vocal_regions` 运行时覆盖 |
+| 261/263 `f0_suspect` 且修不动 | 整段一致倍频时 `_octave_fix` 的邻域参考自己也错，`diff≈0` 不触发 | 内置自相关改为「强峰候选择最低频率」：`[argmax_lag, 2*argmax_lag]` 内取强度 ≥0.85×max 的局部峰中 lag 最大者，从候选阶段回落基频 |
+| 分离两轨互相泄漏 | 外部临时脚本各跑一份，质量不可见 | 新增 `BuiltinSeparateAdapter`（`backend: builtin`），自适应 beta + `separation_quality.json` 如实标注泄漏 |
+| 「按字数造嗡嗡声」一路绿灯 | adapter 只校验有没有交回 WAV、字数对不对，管不了声学内容 | P4 干声体检 `tts_content_check.json`：静音 / 段缺失 / 各段频带特征雷同 |
+| 复制后端被当成 SVC 成功 | `supports_external_f0` 只证明 f0 送达，不证明做了转换 | P6 声学变化体检 `svc_effect_check.json`，识别逐样本相同 |
+| 失真靠人手工列表告知 | 无程序化出口 | `qupai doctor` 子命令 + `all` 结束自动生成 `quality_report.json`，按 config 列出 `verdict` / `blocking` / 每格换模型建议 |
+
+**新增配置键**（全部可选、有默认值、无真实路径）：`input.vocal_regions`、
+`params.p2.vad_percentile / vad_min_region_s / vad_max_gap_s`、
+`params.f0.octave_suppress`、`params.p4.check_dry_content / require_distinct_syllables`、
+`params.p6.check_acoustic_change / require_acoustic_change`。两个 `require_*`
+默认 false（只告警 + 写报告），避免误伤合法演示与真 TTS 的同音字；置 true 则
+硬失败并给可执行 hint。
+
+**诚实边界**：框架不判断「波形里有没有正确歌词」，也不把「有 N 段声音」当「有歌词」；
+中文发音与真变声仍必须接模型。框架保证的是这两格**不被静默冒充**，且
+`demo_only` 结论会明确写进报告与 CLI 输出。
+
+**自检**（`tests/test_quality_general.py`，零权重）：VAD 跳过 2 s 前奏且字边界单调、
+区间覆盖文件的合法/非法格式、强二次谐波下倍频抑制 220 vs 440 Hz 对照、
+干声全静音与雷同片段检出、SVC 复制检出、内置分离等长与泄漏告警落盘、
+`demo_only` 报告含 `svc_passthrough` 阻断项。

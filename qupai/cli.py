@@ -10,6 +10,8 @@ from . import __version__
 from .config import ConfigError, config_summary, load_config
 from .pipeline import STAGES, run
 from .utils.log import AdapterError, QupaiError, set_event_log_dir, setup_logging
+from .utils.quality import build_quality_report, format_quality_report
+from .utils.schema import write_json
 
 STAGE_HELP = {
     "p1": "分离人声/伴奏并生成 vocals_dry",
@@ -23,6 +25,7 @@ STAGE_HELP = {
     "p7": "局部替换、混音与 A/B 试听",
     "all": "顺序运行 P1~P7",
     "validate": "只校验 config 并打印摘要",
+    "doctor": "质量体检：按当前 backend 列出无权重兜底/假成功导致的已知失真与换模型建议",
 }
 
 OVERRIDES = {
@@ -68,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--skip", action="store_true", default=argparse.SUPPRESS)
     p_all.add_argument("--force", action="store_true", default=argparse.SUPPRESS)
     sub.add_parser("validate", help=STAGE_HELP["validate"])
+    sub.add_parser("doctor", help=STAGE_HELP["doctor"])
     return parser
 
 
@@ -103,6 +107,12 @@ def _collect_overrides(args) -> dict:
         k, _, v = item.partition("=")
         out[k.strip()] = v
     return out
+
+
+def _write_quality_report(cfg) -> dict:
+    rep = build_quality_report(cfg, cfg.work_dir)
+    write_json(cfg.work_dir / "quality_report.json", rep)
+    return rep
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -145,6 +155,12 @@ def main(argv: list[str] | None = None) -> int:
         print("配置校验通过（含核心不变量与依赖/权重检查）")
         return 0
 
+    if stage == "doctor":
+        rep = _write_quality_report(cfg)
+        print(format_quality_report(rep))
+        print(f"\n报告已写入：{cfg.work_dir / 'quality_report.json'}")
+        return 0
+
     all_stages = stage == "all"
     insert_tui = bool(getattr(args, "tui", False) or cfg.get("params.tui.auto_in_all", False))
     try:
@@ -177,6 +193,9 @@ def main(argv: list[str] | None = None) -> int:
     if all_stages:
         print("提示：跨语言 / 整首全改 / 字数不等请用独立旁路 "
               f"`qupai --config {args.config} lyric-edit`（需填 backends.lyric_edit）")
+        rep = _write_quality_report(cfg)
+        print(format_quality_report(rep))
+        print(f"质量报告：{cfg.work_dir / 'quality_report.json'}")
     return 0
 
 

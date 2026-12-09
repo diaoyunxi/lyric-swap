@@ -49,6 +49,196 @@ def energy_align_chars(audio: np.ndarray, chars: list[str], sr: int,
     return out
 
 
+def detect_vocal_regions(audio: np.ndarray, sr: int, hop_s: float = 0.01,
+                         percentile: float = 35.0,
+                         min_region_s: float = 0.4,
+                         max_gap_s: float = 0.35) -> list[tuple[float, float]]:
+    """通用静音感知的人声活跃段检测（纯 DSP，不依赖权重，不针对具体歌曲）。
+
+    双阈值 + 形态学：高阈值找可靠有声帧，低阈值向两侧扩展边界；
+    合并短于 max_gap_s 的空洞，丢弃短于 min_region_s 的碎段。
+    返回绝对秒 [(start, end), ...]，单调递增。前奏/间奏/尾奏的长静音
+    因此不会进入字时间轴——这是「均分到全曲」错位的根因。
+    """
+    x = to_mono(audio)
+    env = rms_envelope(x, sr, hop_s)
+    n = int(env.size)
+    if n == 0:
+        return []
+    pk = float(np.max(env))
+    if pk <= 1e-9:
+        return []
+    p = float(np.clip(percentile, 1.0, 99.0))
+    lo = max(float(np.percentile(env, p)), pk * 1e-4, 1e-7)
+    hi = max(float(np.percentile(env, min(100.0, p + 30.0))), lo * 1.8)
+    core = env >= hi
+    wide = env >= lo
+    active = np.zeros(n, dtype=bool)
+    i = 0
+    while i < n:
+        if not core[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and core[j]:
+            j += 1
+        a, b = i, j
+        while a > 0 and wide[a - 1]:
+            a -= 1
+        while b < n and wide[b]:
+            b += 1
+        active[a:b] = True
+        i = j
+    gap_frames = max(0, int(round(max_gap_s / hop_s)))
+    if gap_frames:
+        i = 0
+        while i < n:
+            if active[i]:
+                i += 1
+                continue
+            j = i
+            while j < n and not active[j]:
+                j += 1
+            if j - i <= gap_frames and i > 0 and j < n:
+                active[i:j] = True
+            i = j
+    regions: list[tuple[float, float]] = []
+    i = 0
+    while i < n:
+        if not active[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and active[j]:
+            j += 1
+        if (j - i) * hop_s >= min_region_s:
+            regions.append((float(i * hop_s), float(j * hop_s)))
+        i = j
+    if not regions:
+        # 退化：整条静音/极平坦信号时仍给出一段，避免上游把字塞到 0 秒
+        nz = np.where(env > lo)[0]
+        if nz.size:
+            return [(float(nz[0] * hop_s), float((nz[-1] + 1) * hop_s))]
+        return [(0.0, float(n * hop_s))]
+    return regions
+
+
+def align_chars_in_regions(audio: np.ndarray, chars: list[str], sr: int,
+                           regions: list[tuple[float, float]],
+                           hop_s: float = 0.01,
+                           search_ms: float = 15.0) -> list[dict]:
+    """把字分配到人声活跃段内，段间静音不占用字时间。
+
+    按各段时长比例把「整数个」字分配给每段，每个字完整落在单一段内。
+    这很关键：若把压缩时间轴上的相邻点直接映射回真实时间，跨段边界的字
+    会 start 在段 A 末尾、end 在段 B 开头，中间长静音被跳过，槽位时长被
+    压成几十毫秒，P5 的伸缩比会直接爆表。适用于任意歌曲，不含特例。
+    """
+    x = to_mono(audio)
+    if not chars:
+        return []
+    valid = [(float(a), float(b)) for a, b in regions if float(b) > float(a)]
+    if not valid:
+        return energy_align_chars(audio, chars, sr, hop_s)
+    durs = [b - a for a, b in valid]
+    total = sum(durs)
+    if total <= 0:
+        return energy_align_chars(audio, chars, sr, hop_s)
+
+    # 最大余数法：按段长比例分配字数，保证总数严格等于 len(chars)
+    raw = [len(chars) * d / total for d in durs]
+    counts = [int(np.floor(r)) for r in raw]
+    remain = len(chars) - sum(counts)
+    if remain > 0:
+        order = np.argsort([r - c for r, c in zip(raw, counts)])[::-1]
+        for i in order[:remain]:
+            counts[int(i)] += 1
+    # 段数多于字数时可能有段分到 0 字，跳过即可（不强行每塞一个字）
+
+    out: list[dict] = []
+    ci = 0
+    for (a, b), k in zip(valid, counts):
+        if k <= 0 or ci >= len(chars):
+            continue
+        step = (b - a) / k
+        lo_s, hi_s = int(round(a * sr)), int(round(b * sr))
+        for j in range(k):
+            if ci >= len(chars):
+                break
+            s = a + j * step
+            e = a + (j + 1) * step
+            s_samp = find_low_energy_point(x, int(round(s * sr)), sr, search_ms=search_ms)
+            e_samp = find_low_energy_point(x, int(round(e * sr)), sr, search_ms=search_ms)
+            # 切口不得越出本活跃段
+            s_samp = int(np.clip(s_samp, lo_s, max(lo_s, hi_s - 1)))
+            e_samp = int(np.clip(e_samp, lo_s, hi_s))
+            start = s_samp / sr
+            end = min(max(e_samp / sr, start + 0.05), b)
+            if end <= start:
+                end = min(start + 0.05, b)
+            out.append({"char": chars[ci], "start": round(start, 4),
+                        "end": round(end, 4)})
+            ci += 1
+    return out
+
+
+def load_vocal_regions_override(cfg, song_duration_s: float) -> list[tuple[float, float]] | None:
+    """运行时覆盖自动 VAD：读 input.vocal_regions 指向的 JSON（绝对秒）。
+
+    支持 [[start,end], ...] 或 {"regions": [[start,end], ...]}；
+    不填返回 None（走自动 VAD）。任何格式错误都给出「应以什么形式提供」。
+    """
+    import json
+    from pathlib import Path
+
+    from .log import QupaiError
+
+    raw = cfg.get("input.vocal_regions")
+    if not raw:
+        return None
+    p = Path(str(raw))
+    if not p.is_absolute():
+        p = cfg.source.parent / p
+    if not p.is_file():
+        raise QupaiError(
+            f"input.vocal_regions 指向的文件不存在：{p}",
+            hint="应以 JSON 文件提供绝对秒区间，例如 [[24.0, 48.5], [62.0, 90.0]]；"
+                 "或删除该键让程序自动做静音感知 VAD",
+        )
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise QupaiError(f"input.vocal_regions 不是合法 JSON：{exc}",
+                         hint="应为 [[start,end], ...] 或 {\"regions\": [[start,end], ...]}，单位绝对秒") from exc
+    items = data.get("regions") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise QupaiError("input.vocal_regions 必须是区间数组",
+                         hint="应为 [[start,end], ...]，每项两个数值，单位绝对秒")
+    out: list[tuple[float, float]] = []
+    for i, it in enumerate(items):
+        if not isinstance(it, (list, tuple)) or len(it) != 2:
+            raise QupaiError(f"input.vocal_regions[{i}] 必须是 [start, end] 两个数值",
+                             hint="示例：[[24.0, 48.5], [62.0, 90.0]]")
+        try:
+            a, b = float(it[0]), float(it[1])
+        except (TypeError, ValueError) as exc:
+            raise QupaiError(f"input.vocal_regions[{i}] 含非数值：{it!r}",
+                             hint="区间端点必须是绝对秒（数值）") from exc
+        if not (0.0 <= a < b <= song_duration_s + 0.5):
+            raise QupaiError(
+                f"input.vocal_regions[{i}] = [{a}, {b}] 非法（歌曲时长 {song_duration_s:.2f}s）",
+                hint="应满足 0 <= start < end <= 歌曲时长；单位绝对秒，不用 LRC/帧号/小节",
+            )
+        if out and a < out[-1][1]:
+            raise QupaiError(f"input.vocal_regions[{i}] 与前一区间重叠/倒退",
+                             hint="区间必须按时间单调递增且不重叠")
+        out.append((a, b))
+    if not out:
+        raise QupaiError("input.vocal_regions 为空",
+                         hint="至少给一个 [start,end] 区间，或删除该键走自动 VAD")
+    return out
+
+
 def enforce_monotonic(items: list[dict], gap: float = 0.01) -> list[dict]:
     """强制时间戳单调递增：倒退则设为上一个 end + gap。原地修改并返回。"""
     prev_end = -1.0

@@ -143,6 +143,9 @@ def _check_invariants(resolved: dict, flat: dict, problems: list[str]) -> None:
         ("params.tui.preview_fade_ms", 1.0, 20.0, "TUI 试听淡化 1–20ms"),
         ("params.tui.player_timeout_s", 1.0, 300.0, "TUI 播放器超时 1–300s"),
         ("params.lyric_edit.max_length_diff_s", 0.0, 30.0, "歌词编辑输出时长偏差上限 0–30s"),
+        ("params.p2.vad_percentile", 1.0, 99.0, "VAD 能量百分位 1–99"),
+        ("params.p2.vad_min_region_s", 0.05, 10.0, "VAD 最短活跃段 0.05–10s"),
+        ("params.p2.vad_max_gap_s", 0.0, 5.0, "VAD 最大合并空洞 0–5s"),
     )
     for key, lo, hi, why in ranges:
         v = _num(resolved, key, (lo + hi) / 2.0)

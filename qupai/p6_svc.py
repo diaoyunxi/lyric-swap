@@ -144,6 +144,28 @@ def run(ctx: Context) -> dict:
 
         if processed == 0:
             raise QupaiError("没有可推理的改词片段", hint="检查 changed_lines.json 与 aligned_dry.wav 是否为空")
+
+        # 声学变化体检：supports_external_f0 只证明「f0 曲线送到了」，
+        # 不证明后端真的做了音色/歌唱转换。若输出与输入逐样本相同，如实写盘告警，
+        # 不把「复制」伪装成 SVC 成功；可配为硬失败。
+        if bool(ctx.param("p6.check_acoustic_change", True)):
+            from .utils.quality import check_svc_acoustic_change
+            from .utils.schema import write_json
+
+            eff = check_svc_acoustic_change(aligned, vocals_new, spans, sr)
+            write_json(work / "svc_effect_check.json", eff)
+            info.update({"acoustic_change": eff["changed"]})
+            if eff["passthrough"]:
+                ctx.logger.warning("P6 声学体检：%s", eff["message"])
+                if bool(ctx.param("p6.require_acoustic_change", False)):
+                    raise QupaiError(
+                        "SVC 后端只是复制输入，拒绝伪装成已换音色/已歌唱",
+                        hint="接支持显式外部 f0 的歌声转换模型；或用 "
+                             "`qupai --config <cfg> lyric-edit` 走歌词编辑旁路。"
+                             "只想跑通链路可保留默认告警（不改 params.p6.require_acoustic_change）",
+                        code=4,
+                    )
+
         save_audio(out_p, vocals_new, sr)
         info.update({"chunks": processed, "mix_ratio": mix_ratio,
                      "crossfade_ms": float(ctx.param("p6.crossfade_ms", 12.0))})

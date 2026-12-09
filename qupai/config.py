@@ -90,12 +90,29 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
     "params.p7.reverb_taps": ("list", False, [[31.0, 0.55], [47.0, 0.42], [71.0, 0.32], [103.0, 0.22]],
                               "内置混响抽头（list[[延迟毫秒, 增益]]，可增删；与 p7_mix.DEFAULT_REVERB_TAPS 一致）"),
     "params.p7.ab_segment_s": ("float", False, 2.0, "A/B 文件每段时长秒（float）"),
+
+    # 通用质量保障（不针对任何具体歌曲）：静音感知对齐、倍频抑制、假成功体检
+    "input.vocal_regions": ("path", False, None,
+                           "人声活跃段区间 JSON（str 路径，可选；绝对秒 [[start,end],...] 或 {\"regions\": [...]}；"
+                           "不填则程序自动做静音感知 VAD）"),
+    "params.p2.vad_percentile": ("float", False, 35.0, "VAD 能量百分位阈值（float，1~99；越低越容易判为有声）"),
+    "params.p2.vad_min_region_s": ("float", False, 0.4, "VAD 最短活跃段秒（float，0.05~10；更短的碎段丢弃）"),
+    "params.p2.vad_max_gap_s": ("float", False, 0.35, "VAD 最大合并空洞秒（float，0~5；更长的静音保持断开，不分配字）"),
+    "params.f0.octave_suppress": ("bool", False, True,
+                                  "内置 f0 是否启用强峰候选择最低频率（bool；专治整段一致倍频，默认 true）"),
+    "params.p4.check_dry_content": ("bool", False, True, "P4 是否做干声内容体检（bool；写 tts_content_check.json）"),
+    "params.p4.require_distinct_syllables": ("bool", False, False,
+                                             "干声体检不合格时是否非 0 退出（bool；默认只告警，避免误伤真 TTS 的同音字）"),
+    "params.p6.check_acoustic_change": ("bool", False, True, "P6 是否做声学变化体检（bool；写 svc_effect_check.json）"),
+    "params.p6.require_acoustic_change": ("bool", False, False,
+                                          "检出「复制冒充 SVC」时是否非 0 退出（bool；默认告警并写质量报告）"),
 }
 
 BACKEND_KINDS = ("separate", "dereverb", "reverb", "align", "f0", "tts", "svc", "lyric_edit")
 # 歌词编辑是独立旁路，不属于 P1~P7 必填五类；不填不影响原有流水线。
 REQUIRED_BACKENDS = ("separate", "align", "f0", "tts", "svc")
-BUILTIN_ALLOWED = ("align", "f0")
+# separate 也允许 builtin：纯 DSP 中置抵消，配合 separation_quality.json 如实标注泄漏。
+BUILTIN_ALLOWED = ("separate", "align", "f0")
 
 
 def _backend_keys(kind: str) -> dict[str, tuple[str, bool, Any, str]]:

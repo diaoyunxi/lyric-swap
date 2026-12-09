@@ -6,11 +6,14 @@ from typing import Any
 
 from ..utils.log import AdapterError
 from .base import BaseAdapter
-from .builtin import BuiltinAlignAdapter, BuiltinF0Adapter
+from .builtin import (BuiltinAlignAdapter, BuiltinF0Adapter,
+                      BuiltinSeparateAdapter)
 from .command import CommandAdapter
 from .python_mod import PythonAdapter
 
+# 内置兜底：纯 DSP、无权重。TTS / SVC 没有内置实现（框架不伪造推理）。
 BUILTIN = {
+    "separate": BuiltinSeparateAdapter,
     "align": BuiltinAlignAdapter,
     "f0": BuiltinF0Adapter,
 }
@@ -33,7 +36,8 @@ def build_adapter(cfg: Any, kind: str, work_dir: str | Path) -> BaseAdapter:
         if cls is None:
             raise AdapterError(
                 f"{kind} 不支持 builtin 后端",
-                hint="分离/TTS/SVC 必须接入真实模型：backend 设为 command 或 python",
+                hint="TTS / SVC / 歌词编辑必须接入真实模型：backend 设为 command 或 python；"
+                     "框架不会用复制输入来伪装推理成功",
             )
         return cls(cfg, kind, work_dir)
     raise AdapterError(

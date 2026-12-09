@@ -140,6 +140,18 @@ def run(ctx: Context) -> dict:
                     )
 
             chars = _read_chars(result, char_json)
+            # 契约：字级时间戳必须覆盖本句 WAV 的实际时长。演示/自建 TTS 常把
+            # 干声按 duration_hint_s 伸缩，却仍交回原始步长的 chars，P5 会据此
+            # 算出离谱伸缩比。不一致就丢弃并回退到对齐 adapter 重新对一次。
+            if chars is not None and audio is not None:
+                span = (max(float(c["end"]) for c in chars)
+                        - min(float(c["start"]) for c in chars))
+                dur = len(audio) / sr
+                if span <= 0 or abs(span - dur) / max(dur, 1e-6) > 0.15:
+                    ctx.logger.warning(
+                        "第 %d 句字级时间戳跨度 %.3fs 与干声时长 %.3fs 不一致，回退重新对齐",
+                        lid, span, dur)
+                    chars = None
             if chars is None:
                 if align is None:
                     align = build_adapter(ctx.cfg, "align", work)
@@ -163,6 +175,29 @@ def run(ctx: Context) -> dict:
                            "end": round(float(c["end"]), 4)} for c in chars],
             }
             write_json(char_json, {"chars": chars})
+
+        # 干声内容体检：框架只校验「有没有交回 WAV / 字数对不对」，校验不了
+        # 声音里有没有歌词。这里把可观测硬缺陷（全静音、段缺失、各段雷同）
+        # 如实落盘，避免「按字数造 N 段嗡嗡声」被当成有效 TTS 一路绿灯。
+        if bool(ctx.param("p4.check_dry_content", True)):
+            from .utils.quality import check_tts_dry_content
+
+            per_line = []
+            for lid in changed:
+                rec = manifest["lines"][str(lid)]
+                per_line.append((lid, rec["chars"],
+                                 load_audio(rec["wav"], sr=sr, mono=True)))
+            check = check_tts_dry_content(per_line, sr)
+            write_json(work / "tts_content_check.json", check)
+            for flag in check["flags"]:
+                ctx.logger.warning("P4 干声体检：%s", flag)
+            info.update({"dry_content_ok": check["ok"]})
+            if not check["ok"] and bool(ctx.param("p4.require_distinct_syllables", False)):
+                raise QupaiError(
+                    f"P4 干声体检不合格：{'；'.join(check['flags'])}",
+                    hint="接真正按新歌词逐字发音的 TTS；adapter 契约管不了声学内容，"
+                         "必须由接入的 TTS 保证。详见 work/tts_content_check.json",
+                )
 
         save_audio(dry_p, tts_dry, sr)
         write_json(manifest_p, manifest)

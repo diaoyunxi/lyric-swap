@@ -648,6 +648,61 @@ python -m pytest -q
 - 新增 `test_no_phantom_config_keys`：扫描 KEYSPEC 与 `ctx.param/cfg.get`，任何「声明了没接线」的键都会让 CI 失败
 - 关于「写死的频率」：`44100` 采样率、`440.0` A4 基准、`builtin` 自相关 `fmin=55/fmax=1100` 是度量衡，写死合理；旋律 f0 来自运行时提取的 `slots.json`，`220Hz` 现只是 `speech_f0_hz` 的默认值，测试里的 `220+20*i` 是假数据
 
+## 通用质量保障（不针对任何具体歌曲）
+
+真实歌曲上用「全 builtin / 无权重」跑通后，暴露的不是某一首歌的参数问题，而是
+框架层的通用缺陷。下面五项已修进代码，对任意歌曲生效，配置里不含任何歌曲名、
+路径或写死时间。
+
+**① 时间轴：静音感知 VAD，不再把字均分到全曲**
+`P2` 先用双阈值能量包络找出人声活跃段，字只在这些段内按「压缩时间轴」分配，
+前奏 / 间奏 / 尾奏的长静音不占字时间。结果写 `work/vocal_regions.json`（可审计）。
+接了强制对齐模型或人工标注时，用运行时输入覆盖自动 VAD：
+
+```yaml
+input:
+  vocal_regions: null   # 改成你自己的 JSON：[[24.0, 48.5], [62.0, 90.0]]（绝对秒）
+```
+
+支持 `[[start,end], ...]` 或 `{"regions": [...]}`；非法格式会打印「应以什么形式提供」并非 0 退出。
+调 `params.p2.vad_percentile / vad_min_region_s / vad_max_gap_s` 可改 VAD 灵敏度。
+
+**② f0：修「整段一致倍频」**
+后处理 `_octave_fix` 依赖邻域参考；当整段都被倍频污染时参考自己也错，
+`diff≈0` 检测不到。内置提取改为在 `[argmax_lag, 2*argmax_lag]` 内取「强度接近最大值」
+的局部峰中 **lag 最大（频率最低）** 者，从候选阶段把高八度拉回基频。
+`params.f0.octave_suppress`（默认 true）可关掉做 A/B。
+
+**③ 分离：内置 `builtin` 后端 + 泄漏自检**
+`backends.separate.backend: builtin` 用中置声道抵消做无权重粗分离（需立体声），
+自适应 beta，并写 `work/separation_quality.json`（两轨相关系数、泄漏告警）。
+**它如实标注「两轨互相泄漏、非模型输出」**，不伪装成分离模型结果。
+
+**④ 堵住「假成功」**
+- `P4` 干声体检 → `work/tts_content_check.json`：全静音、字片段缺失、各字片段
+  频带特征几乎完全相同（疑似「按字数造 N 段嗡嗡声」）都告警。
+  `params.p4.require_distinct_syllables: true` 可改成非 0 退出。
+  ⚠️ 体检**不判断波形里有没有正确歌词**——那需要真实 TTS，框架不会把
+  「有 N 段声音」当成「有歌词」。
+- `P6` 声学变化体检 → `work/svc_effect_check.json`：`supports_external_f0` 只证明
+  f0 曲线送到了，不证明后端做了转换。若输出与输入逐样本相同，识别为「复制冒充 SVC」，
+  告警并写进质量报告；`params.p6.require_acoustic_change: true` 可改成非 0 退出。
+
+**⑤ `doctor`：把失真表变成程序输出**
+
+```bash
+qupai --config my.yaml doctor          # 只体检，写 work/quality_report.json
+qupai --config my.yaml all             # 跑完自动打印质量结论并写同一份报告
+```
+
+报告按当前 config 列出每类 backend 是不是无权重兜底、对应已知失真、该换什么模型，
+并给出 `verdict`（`demo_only` / `model_dependent`）与 `blocking` 列表。
+`demo_only` 的含义是：**产物只能用于验证链路，不能当成品**。
+
+剩余两类必须靠模型，框架不假装解决：中文正确发音（接中文零样本 TTS）、
+真正换音色并把念白转成歌唱（接支持显式外部 f0 的 SVC）。框架能做的是
+确保这两格**不被复制/嗡嗡声静默冒充**，并把缺口明确列出来。
+
 ## 已知限制
 
 - 说话音色 ≠ 歌唱音色：零样本 TTS 的参考音频即使很像，唱起来也会变；这是模型能力问题，不是参数能完全解决的。

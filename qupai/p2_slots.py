@@ -132,8 +132,32 @@ def run(ctx: Context) -> dict:
         if not flat:
             raise QupaiError("原歌词没有可用汉字")
 
-        # 1) 粗对齐：只用于分片时决定每个切片包含哪些字
-        coarse = energy_align_chars(dry, [c["char"] for c in flat], sr)
+        # 1) 粗对齐：静音感知的人声活跃段内分配，前奏/间奏/尾奏不占字时间。
+        #    旧实现把 263 字均分到整条音频（含前奏），改词区间因此整体错位。
+        #    可用 input.vocal_regions（绝对秒 JSON）在运行时覆盖自动 VAD，
+        #    便于接入强制对齐结果或人工标注——不针对任何具体歌曲写死时间。
+        from .utils import align as align_lib
+
+        vad = {
+            "percentile": float(ctx.param("p2.vad_percentile", 35.0)),
+            "min_region_s": float(ctx.param("p2.vad_min_region_s", 0.4)),
+            "max_gap_s": float(ctx.param("p2.vad_max_gap_s", 0.35)),
+        }
+        overridden = align_lib.load_vocal_regions_override(ctx.cfg, len(dry) / sr)
+        regions = overridden if overridden is not None else align_lib.detect_vocal_regions(
+            dry, sr, hop_s, **vad)
+        write_json(work / "vocal_regions.json", {
+            "source": "input.vocal_regions (override)" if overridden else "auto_vad",
+            "params": vad,
+            "song_s": round(len(dry) / sr, 3),
+            "total_active_s": round(sum(b - a for a, b in regions), 3),
+            "regions": [{"start": round(a, 4), "end": round(b, 4)} for a, b in regions],
+            "note": "字只分配到这些活跃段内；段间长静音不占字时间。单位绝对秒。",
+        })
+        ctx.logger.info("VAD：%d 段活跃区 / 共 %.2fs（全曲 %.2fs）",
+                        len(regions), sum(b - a for a, b in regions), len(dry) / sr)
+        coarse = align_lib.align_chars_in_regions(
+            dry, [c["char"] for c in flat], sr, regions, hop_s)
         coarse = enforce_monotonic(coarse)
 
         # 2) 精对齐：分片调用对齐 adapter，偏移量加回全局时间
@@ -145,7 +169,23 @@ def run(ctx: Context) -> dict:
         ctx.logger.info("对齐切片 %d 段（chunk=%.1fs overlap=%.1fs）", len(chunks), chunk_s, overlap_s)
 
         best: dict[int, tuple[float, dict]] = {}
-        if not chunked:
+        backend_kind = str(ctx.cfg.get("backends.align.backend", "") or "")
+        # builtin 与 coarse 用的是同一套静音感知算法。对切片再跑一次 VAD，
+        # 「该片字数」与「该片内活跃段时长」预算不一致，会把字挤成几毫秒
+        # （上一轮真歌上出现过 0.01s 槽位、P5 伸缩比 0.164）。builtin 直接
+        # 用全曲时间轴；只有真实对齐模型才有必要分片推理。
+        chunked = bool(ctx.param("p2.chunked_align", True)) and backend_kind != "builtin"
+        active_s = sum(b - a for a, b in regions)
+        coverage = active_s / max(len(dry) / sr, 1e-6)
+        if coverage < 0.30 or coverage > 0.95:
+            ctx.logger.warning(
+                "VAD 活跃段覆盖率 %.1f%% 可疑：可能是分离泄漏或阈值不当；"
+                "建议用 input.vocal_regions 注入标注，或接强制对齐模型", coverage * 100)
+        if backend_kind == "builtin":
+            ctx.logger.info("builtin 对齐：直接使用全曲静音感知时间轴（不做重复分片）")
+            for i, c in enumerate(coarse):
+                best[i] = (1.0, c)
+        elif not chunked:
             ts = _align_chunk(align, work / "vocals_dry.wav", [c["char"] for c in flat], sr, work, "full")
             if len(ts) != len(flat):
                 raise QupaiError(
