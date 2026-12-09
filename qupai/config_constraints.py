@@ -146,7 +146,23 @@ def _check_invariants(resolved: dict, flat: dict, problems: list[str]) -> None:
         ("params.p2.vad_percentile", 1.0, 99.0, "VAD 能量百分位 1–99"),
         ("params.p2.vad_min_region_s", 0.05, 10.0, "VAD 最短活跃段 0.05–10s"),
         ("params.p2.vad_max_gap_s", 0.0, 5.0, "VAD 最大合并空洞 0–5s"),
+        ("params.p2.char_duration_energy_alpha", 0.0, 1.0, "字长分配时间占比 0–1"),
+        ("params.p2.char_duration_min_ratio", 0.1, 1.0, "单字时长下限倍率 0.1–1"),
+        ("params.p2.char_duration_max_ratio", 1.0, 5.0, "单字时长上限倍率 1–5"),
     )
+    mode = str(resolved.get("params.p2.char_duration_mode", "energy") or "")
+    if mode not in ("energy", "uniform"):
+        problems.append(
+            f"取值范围错误：params.p2.char_duration_mode={mode!r} 只能是 energy / uniform；"
+            "应以 config/params.p2.char_duration_mode 提供"
+        )
+    mn = _num(resolved, "params.p2.char_duration_min_ratio", 0.45)
+    mx = _num(resolved, "params.p2.char_duration_max_ratio", 2.2)
+    if mn >= mx:
+        problems.append(
+            f"取值范围错误：字长下限倍率 {mn} 必须小于上限倍率 {mx}；"
+            "应以 config/params.p2.char_duration_min_ratio / max_ratio 提供"
+        )
     for key, lo, hi, why in ranges:
         v = _num(resolved, key, (lo + hi) / 2.0)
         if not (lo - 1e-9 <= v <= hi + 1e-9):

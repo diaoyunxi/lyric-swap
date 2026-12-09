@@ -95,6 +95,18 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
     "input.vocal_regions": ("path", False, None,
                            "人声活跃段区间 JSON（str 路径，可选；绝对秒 [[start,end],...] 或 {\"regions\": [...]}；"
                            "不填则程序自动做静音感知 VAD）"),
+    "input.char_timestamps": ("path", False, None,
+                              "精确逐字时间戳 JSON（str 路径，可选；绝对秒 [[start,end],...] 或 "
+                              "{\"chars\":[{\"start\":..,\"end\":..}]}，条数必须等于原歌词字数；"
+                              "接强制对齐模型/人工标注时用它覆盖自动猜测）"),
+    "params.p2.char_duration_mode": ("str", False, "energy",
+                                     "段内字长分配（str：energy=按时间+能量密度非均匀；uniform=等分做 A/B）"),
+    "params.p2.char_duration_energy_alpha": ("float", False, 0.35,
+                                             "energy 模式里时间占比（float，0~1；越大越接近等分）"),
+    "params.p2.char_duration_min_ratio": ("float", False, 0.45,
+                                          "单字时长下限（float，相对段内均值；0.1~1）"),
+    "params.p2.char_duration_max_ratio": ("float", False, 2.2,
+                                          "单字时长上限（float，相对段内均值；1~5）"),
     "params.p2.vad_percentile": ("float", False, 35.0, "VAD 能量百分位阈值（float，1~99；越低越容易判为有声）"),
     "params.p2.vad_min_region_s": ("float", False, 0.4, "VAD 最短活跃段秒（float，0.05~10；更短的碎段丢弃）"),
     "params.p2.vad_max_gap_s": ("float", False, 0.35, "VAD 最大合并空洞秒（float，0~5；更长的静音保持断开，不分配字）"),

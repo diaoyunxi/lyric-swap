@@ -123,16 +123,69 @@ def detect_vocal_regions(audio: np.ndarray, sr: int, hop_s: float = 0.01,
     return regions
 
 
+def _region_edges_energy(x: np.ndarray, sr: int, a: float, b: float, k: int,
+                         hop_s: float, alpha: float,
+                         min_ratio: float, max_ratio: float) -> list[float]:
+    """段内非均匀字边界：按「时间 + 能量」混合密度分配，再钳制时长范围。
+
+    真实演唱里拖长音往往能量衰减、快字连唱能量高，所以密度用
+    w(t) = alpha + (1-alpha)*env(t)：能量高处字更密（短），衰减的长音处
+    字更疏（长）。边界吸附低能量点，最后把每字时长钳制到段均值的
+    [min_ratio, max_ratio] 倍并重新归一化，保证总和守恒、严格单调。
+    """
+    i0, i1 = int(round(a * sr)), int(round(b * sr))
+    seg = x[i0:i1]
+    if k <= 1 or seg.size < 32:
+        return [a, b]
+    env = rms_envelope(seg, sr, hop_s)
+    if env.size < 4:
+        return [a + (b - a) * j / k for j in range(k + 1)]
+    # 平滑，避免逐帧毛刺把字长切碎
+    win = min(9, max(3, int(round(0.05 / hop_s)) | 1))
+    if win > 1:
+        ker = np.ones(win) / win
+        env = np.convolve(env, ker, mode="same")
+    peak = float(np.max(env)) + 1e-12
+    w = alpha + (1.0 - alpha) * (env / peak)
+    score = np.cumsum(w)
+    total = float(score[-1])
+    if total <= 0:
+        return [a + (b - a) * j / k for j in range(k + 1)]
+    edges = [a]
+    for j in range(1, k):
+        u = total * j / k
+        idx = int(np.searchsorted(score, u))
+        edges.append(a + min(idx * hop_s, b - a))
+    edges.append(b)
+
+    # 钳制极端字长：先 clip 时长，再按比例缩放回总长，保持边界数不变
+    d = np.diff(np.asarray(edges, dtype=np.float64))
+    mean = float(np.mean(d))
+    d = np.clip(d, mean * min_ratio, mean * max_ratio)
+    d = d * ((b - a) / float(np.sum(d)))
+    edges = [a] + [a + float(np.sum(d[:i + 1])) for i in range(k - 1)] + [b]
+    return edges
+
+
 def align_chars_in_regions(audio: np.ndarray, chars: list[str], sr: int,
                            regions: list[tuple[float, float]],
                            hop_s: float = 0.01,
-                           search_ms: float = 15.0) -> list[dict]:
+                           search_ms: float = 15.0,
+                           mode: str = "energy",
+                           energy_alpha: float = 0.35,
+                           min_ratio: float = 0.45,
+                           max_ratio: float = 2.2) -> list[dict]:
     """把字分配到人声活跃段内，段间静音不占用字时间。
 
-    按各段时长比例把「整数个」字分配给每段，每个字完整落在单一段内。
-    这很关键：若把压缩时间轴上的相邻点直接映射回真实时间，跨段边界的字
-    会 start 在段 A 末尾、end 在段 B 开头，中间长静音被跳过，槽位时长被
-    压成几十毫秒，P5 的伸缩比会直接爆表。适用于任意歌曲，不含特例。
+    按各段时长比例把「整数个」字分配给每段，每个字完整落在单一段内
+    （跨段边界的字会 start 在段 A 末尾、end 在段 B 开头，中间长静音被
+    跳过，槽位被压成几十毫秒，P5 伸缩比会直接爆表）。
+
+    mode:
+      energy  —— 段内按「时间 + 能量」密度非均匀分配（默认）。字长不再全相等，
+                 更贴近拖长音 / 快字 / 气口，但仍是**无权重猜测**；
+      uniform —— 段内等分（旧行为，保留做 A/B）。
+    精确字长应由对齐 adapter 给出，或用 input.char_timestamps 在运行时注入。
     """
     x = to_mono(audio)
     if not chars:
@@ -153,23 +206,27 @@ def align_chars_in_regions(audio: np.ndarray, chars: list[str], sr: int,
         order = np.argsort([r - c for r, c in zip(raw, counts)])[::-1]
         for i in order[:remain]:
             counts[int(i)] += 1
-    # 段数多于字数时可能有段分到 0 字，跳过即可（不强行每塞一个字）
 
     out: list[dict] = []
     ci = 0
     for (a, b), k in zip(valid, counts):
         if k <= 0 or ci >= len(chars):
             continue
-        step = (b - a) / k
+        if mode == "energy":
+            edges = _region_edges_energy(x, sr, a, b, k, hop_s,
+                                         float(np.clip(energy_alpha, 0.0, 1.0)),
+                                         min_ratio, max_ratio)
+        else:
+            edges = [a + (b - a) * j / k for j in range(k + 1)]
         lo_s, hi_s = int(round(a * sr)), int(round(b * sr))
         for j in range(k):
             if ci >= len(chars):
                 break
-            s = a + j * step
-            e = a + (j + 1) * step
-            s_samp = find_low_energy_point(x, int(round(s * sr)), sr, search_ms=search_ms)
-            e_samp = find_low_energy_point(x, int(round(e * sr)), sr, search_ms=search_ms)
-            # 切口不得越出本活跃段
+            s_samp = find_low_energy_point(x, int(round(edges[j] * sr)), sr,
+                                           search_ms=search_ms)
+            e_samp = find_low_energy_point(x, int(round(edges[j + 1] * sr)), sr,
+                                           search_ms=search_ms)
+            # 切口不得越出本活跃段，也不得越过相邻字边界
             s_samp = int(np.clip(s_samp, lo_s, max(lo_s, hi_s - 1)))
             e_samp = int(np.clip(e_samp, lo_s, hi_s))
             start = s_samp / sr
@@ -179,6 +236,78 @@ def align_chars_in_regions(audio: np.ndarray, chars: list[str], sr: int,
             out.append({"char": chars[ci], "start": round(start, 4),
                         "end": round(end, 4)})
             ci += 1
+    return out
+
+
+def load_char_timestamps_override(cfg, n_chars: int,
+                                  song_duration_s: float) -> list[dict] | None:
+    """运行时注入精确逐字时间戳（接强制对齐 / 人工标注的正解入口）。
+
+    支持：
+      [[start,end], ...]
+      {"chars": [{"char": "...", "start": 1.2, "end": 1.6}, ...]}
+      {"spans": [[start,end], ...]}
+    单位绝对秒，不用 LRC / 帧号 / 小节。数量必须等于原歌词字数；
+    不填返回 None（走自动 VAD）。任何格式错误都给「应以什么形式提供」。
+    """
+    import json
+    from pathlib import Path
+
+    from .log import QupaiError
+
+    raw = cfg.get("input.char_timestamps")
+    if not raw:
+        return None
+    p = Path(str(raw))
+    if not p.is_absolute():
+        p = cfg.source.parent / p
+    if not p.is_file():
+        raise QupaiError(
+            f"input.char_timestamps 指向的文件不存在：{p}",
+            hint="应以 JSON 文件提供逐字绝对秒时间戳，例如 "
+                 "[[24.10, 24.65], [24.65, 25.20], ...]；或删除该键走自动 VAD",
+        )
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise QupaiError(f"input.char_timestamps 不是合法 JSON：{exc}",
+                         hint="应为 [[start,end], ...] 或 {\"chars\": [{\"start\":..,\"end\":..}, ...]}") from exc
+    if isinstance(data, dict):
+        items = data.get("chars") or data.get("spans")
+    else:
+        items = data
+    if not isinstance(items, list):
+        raise QupaiError("input.char_timestamps 必须是逐字区间数组",
+                         hint="应为 [[start,end], ...]，长度等于原歌词字数，单位绝对秒")
+    if len(items) != n_chars:
+        raise QupaiError(
+            f"input.char_timestamps 有 {len(items)} 条，原歌词有 {n_chars} 个字",
+            hint="数量必须严格相等（一字一槽）；不要自动截断/补字，"
+                 "字数不等请用 `qupai --config <cfg> lyric-edit` 旁路",
+        )
+    out: list[dict] = []
+    for i, it in enumerate(items):
+        if isinstance(it, dict):
+            a, b, ch = it.get("start"), it.get("end"), it.get("char", "")
+        elif isinstance(it, (list, tuple)) and len(it) == 2:
+            a, b, ch = it[0], it[1], ""
+        else:
+            raise QupaiError(f"input.char_timestamps[{i}] 格式错误：{it!r}",
+                             hint="应为 [start,end] 或 {\"start\":..,\"end\":..}，单位绝对秒")
+        try:
+            a, b = float(a), float(b)
+        except (TypeError, ValueError) as exc:
+            raise QupaiError(f"input.char_timestamps[{i}] 含非数值：{it!r}",
+                             hint="区间端点必须是绝对秒（数值）") from exc
+        if not (0.0 <= a < b <= song_duration_s + 0.5):
+            raise QupaiError(
+                f"input.char_timestamps[{i}] = [{a}, {b}] 非法（歌曲时长 {song_duration_s:.2f}s）",
+                hint="应满足 0 <= start < end <= 歌曲时长；单位绝对秒",
+            )
+        if out and a < out[-1]["end"] - 1e-9:
+            raise QupaiError(f"input.char_timestamps[{i}] 与前一区间倒退/重叠",
+                             hint="逐字区间必须按时间单调递增，一字一槽")
+        out.append({"char": str(ch), "start": round(a, 4), "end": round(b, 4)})
     return out
 
 

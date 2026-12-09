@@ -15,6 +15,7 @@ import soundfile as sf
 
 from qupai.adapters.builtin import (BuiltinF0Adapter, BuiltinSeparateAdapter)
 from qupai.utils.align import (align_chars_in_regions, detect_vocal_regions,
+                               load_char_timestamps_override,
                                load_vocal_regions_override)
 from qupai.utils.log import QupaiError
 from qupai.utils.quality import (build_quality_report, check_svc_acoustic_change,
@@ -166,6 +167,76 @@ def test_builtin_separate_writes_quality_note(tmp_path):
     note = json.loads((work / "separation_quality.json").read_text(encoding="utf-8"))
     assert "warning" in note and "两轨互相泄漏" in note["warning"]
     assert "inst_voc_correlation" in note
+
+
+def test_energy_mode_gives_varying_char_durations_but_keeps_contract():
+    """段内能量衰减（模拟拖长音）时字长不该全相等；uniform 仍可做 A/B。
+
+    还要保证：单调、总和守恒、每字完整落在活跃段内。
+    """
+    n = int(3.0 * SR)
+    t = np.arange(n) / SR
+    env = np.where(t < 1.2, 1.0, np.clip(1.0 - (t - 1.2) / 1.8, 0.08, 1.0))
+    audio = (0.5 * env * np.sin(2 * np.pi * 220 * t)).astype(np.float64)
+    regions = [(0.0, 3.0)]
+    chars = list("春风又绿江南岸畔")
+
+    e = align_chars_in_regions(audio, chars, SR, regions, mode="energy",
+                               min_ratio=0.45, max_ratio=2.2)
+    u = align_chars_in_regions(audio, chars, SR, regions, mode="uniform")
+    de = np.array([x["end"] - x["start"] for x in e])
+    du = np.array([x["end"] - x["start"] for x in u])
+    assert len(e) == len(u) == len(chars)
+    assert float(np.std(de)) > 0.02, f"energy 模式字长仍几乎全相等：{de}"
+    assert float(np.std(du)) < 0.02, f"uniform 应近似等分：{du}"
+    assert all(x["start"] < x["end"] for x in e)
+    assert all(e[i]["end"] <= e[i + 1]["start"] + 1e-6 for i in range(len(e) - 1))
+    assert abs(float(np.sum(de)) - 3.0) < 0.02
+    assert min(x["start"] for x in e) >= 0.0 and max(x["end"] for x in e) <= 3.01
+
+
+def test_char_timestamps_override_validation(tmp_path):
+    p = tmp_path / "chars.json"
+    p.write_text(json.dumps({"chars": [
+        {"char": "春", "start": 1.0, "end": 1.45},
+        {"char": "风", "start": 1.45, "end": 2.30},
+    ]}), encoding="utf-8")
+    cfg = _fake_cfg(extra={"input": {"char_timestamps": str(p)}},
+                    source=tmp_path / "cfg.yaml")
+    got = load_char_timestamps_override(cfg, 2, 10.0)
+    durs = [round(g["end"] - g["start"], 4) for g in got]
+    assert durs == [0.45, 0.85], durs
+
+    with pytest.raises(QupaiError) as e1:
+        load_char_timestamps_override(cfg, 3, 10.0)
+    assert "数量必须严格相等" in (e1.value.hint or "")
+
+    p.write_text(json.dumps([[1.0, 2.0], [1.5, 2.5]]), encoding="utf-8")
+    with pytest.raises(QupaiError) as e2:
+        load_char_timestamps_override(cfg, 2, 10.0)
+    assert "倒退/重叠" in str(e2.value)
+
+    p.write_text("oops", encoding="utf-8")
+    with pytest.raises(QupaiError) as e3:
+        load_char_timestamps_override(cfg, 2, 10.0)
+    assert "JSON" in str(e3.value)
+
+
+def test_tts_duration_hint_is_not_mistaken_for_pitch():
+    """逐字时长是「时长」不是音高：不得被 TTS 禁令误拦。"""
+    from qupai.config_constraints import _check_tts
+
+    resolved = {"backends.tts.command":
+                "python tts.py --out {out_wav} --durations {char_durations_json}"}
+    flat = {"backends.tts.params.char_durations_s": "[0.3, 0.5]"}
+    problems: list[str] = []
+    _check_tts(resolved, flat, problems)
+    assert problems == [], problems
+
+    resolved2 = {"backends.tts.command": "python tts.py --out {out_wav} --pitch {pitch}"}
+    problems2: list[str] = []
+    _check_tts(resolved2, {}, problems2)
+    assert problems2 and "音高" in problems2[0]
 
 
 def test_quality_report_marks_weightless_as_demo_only(tmp_path):

@@ -21,6 +21,11 @@ input:
                                 # 格式 [[24.0, 48.5], [62.0, 90.0]] 或 {"regions": [...]}；
                                 # 不填则程序自动做静音感知 VAD，前奏/间奏/尾奏不占字时间。
                                 # 接入强制对齐模型或人工标注时用这个键覆盖自动结果。
+  char_timestamps: null         # str，可选：精确逐字时间戳 JSON 路径，绝对秒。
+                                # 格式 [[s1,e1],[s2,e2],...] 或 {"chars":[{"start":..,"end":..}, ...]}；
+                                # 条数必须严格等于原歌词字数（一字一槽，不自动截断/补字）。
+                                # 填了就**优先于一切自动猜测**，直接作为 slots 的时间轴。
+                                # 真实演唱每个字长短不同，成品应接强制对齐模型后填这个键。
 
 work_dir: work                  # str，默认 work：中间产物目录
 sr: 44100                      # int，必须 44100
@@ -48,6 +53,14 @@ params:
     vad_percentile: 35.0        # float：VAD 能量百分位（1~99；越低越容易判为有声）
     vad_min_region_s: 0.4       # float：VAD 最短活跃段秒（更短的碎段丢弃）
     vad_max_gap_s: 0.35         # float：VAD 最大合并空洞秒（更长的静音保持断开，不分配字）
+    char_duration_mode: energy  # str：段内字长分配 energy（按时间+能量密度非均匀）| uniform（等分，做 A/B）
+                                #      字长不该全相等：拖长音/快字/气口会改变每字时长
+    char_duration_energy_alpha: 0.35
+                                # float：energy 模式里「时间」占比（0~1；越大越接近等分）
+    char_duration_min_ratio: 0.45  # float：单字时长下限，相对段内均值（0.1~1）
+    char_duration_max_ratio: 2.2   # float：单字时长上限，相对段内均值（1~5）；上限必须大于下限
+    # 统计写入 work/char_durations.json（min/median/max/std/cv）；
+    # cv≈0 且未注入 char_timestamps 时会告警「这是无权重猜测，不是真实演唱节奏」。
   p3:
     high_note_semitones: 5.0    # float：高音判定阈值
     long_note_s: 0.4            # float：长音判定秒数

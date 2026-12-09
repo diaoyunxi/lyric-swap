@@ -146,19 +146,59 @@ def run(ctx: Context) -> dict:
         overridden = align_lib.load_vocal_regions_override(ctx.cfg, len(dry) / sr)
         regions = overridden if overridden is not None else align_lib.detect_vocal_regions(
             dry, sr, hop_s, **vad)
+
+        # 精确字长的正解：运行时注入逐字时间戳（强制对齐结果 / 人工标注）。
+        # 它优先于一切自动猜测；不填才走 VAD + 信号驱动的非均匀分配。
+        exact = align_lib.load_char_timestamps_override(ctx.cfg, len(flat), len(dry) / sr)
+        mode = str(ctx.param("p2.char_duration_mode", "energy") or "energy")
+        alpha = float(ctx.param("p2.char_duration_energy_alpha", 0.35))
+        min_r = float(ctx.param("p2.char_duration_min_ratio", 0.45))
+        max_r = float(ctx.param("p2.char_duration_max_ratio", 2.2))
+
+        if exact is not None:
+            coarse = [{"char": c["char"], "start": t["start"], "end": t["end"]}
+                      for c, t in zip(flat, exact)]
+            source = "input.char_timestamps (exact)"
+        else:
+            coarse = align_lib.align_chars_in_regions(
+                dry, [c["char"] for c in flat], sr, regions, hop_s,
+                mode=mode, energy_alpha=alpha, min_ratio=min_r, max_ratio=max_r)
+            source = f"auto:{mode}"
+        coarse = enforce_monotonic(coarse)
+
+        durs = np.asarray([float(c["end"]) - float(c["start"]) for c in coarse])
+        stats = {
+            "source": source,
+            "mode": mode if exact is None else "exact_override",
+            "count": int(durs.size),
+            "min_s": round(float(np.min(durs)), 4) if durs.size else 0.0,
+            "median_s": round(float(np.median(durs)), 4) if durs.size else 0.0,
+            "max_s": round(float(np.max(durs)), 4) if durs.size else 0.0,
+            "std_s": round(float(np.std(durs)), 4) if durs.size else 0.0,
+            "cv": round(float(np.std(durs) / max(float(np.mean(durs)), 1e-9)), 4) if durs.size else 0.0,
+            "note": "字长不应全相等：拖长音/快字/气口会改变每字时长。"
+                    "exact_override 来自运行时标注；energy/uniform 都是无权重猜测，"
+                    "成品应接字级强制对齐模型。",
+        }
+        write_json(work / "char_durations.json", stats)
         write_json(work / "vocal_regions.json", {
             "source": "input.vocal_regions (override)" if overridden else "auto_vad",
             "params": vad,
             "song_s": round(len(dry) / sr, 3),
             "total_active_s": round(sum(b - a for a, b in regions), 3),
             "regions": [{"start": round(a, 4), "end": round(b, 4)} for a, b in regions],
+            "char_durations": stats,
             "note": "字只分配到这些活跃段内；段间长静音不占字时间。单位绝对秒。",
         })
         ctx.logger.info("VAD：%d 段活跃区 / 共 %.2fs（全曲 %.2fs）",
                         len(regions), sum(b - a for a, b in regions), len(dry) / sr)
-        coarse = align_lib.align_chars_in_regions(
-            dry, [c["char"] for c in flat], sr, regions, hop_s)
-        coarse = enforce_monotonic(coarse)
+        ctx.logger.info("字长：%s min/median/max = %.3f/%.3f/%.3fs（cv=%.3f）",
+                        stats["mode"], stats["min_s"], stats["median_s"],
+                        stats["max_s"], stats["cv"])
+        if exact is None and stats["cv"] < 0.01:
+            ctx.logger.warning(
+                "所有字时长几乎完全相同（cv=%.4f），这是无权重猜测而非真实演唱节奏；"
+                "建议用 input.char_timestamps 注入强制对齐结果或人工标注", stats["cv"])
 
         # 2) 精对齐：分片调用对齐 adapter，偏移量加回全局时间
         align = build_adapter(ctx.cfg, "align", work)
@@ -181,7 +221,11 @@ def run(ctx: Context) -> dict:
             ctx.logger.warning(
                 "VAD 活跃段覆盖率 %.1f%% 可疑：可能是分离泄漏或阈值不当；"
                 "建议用 input.vocal_regions 注入标注，或接强制对齐模型", coverage * 100)
-        if backend_kind == "builtin":
+        if exact is not None:
+            ctx.logger.info("已注入精确逐字时间戳：跳过对齐 adapter，直接采用标注时间轴")
+            for i, c in enumerate(coarse):
+                best[i] = (1.0, c)
+        elif backend_kind == "builtin":
             ctx.logger.info("builtin 对齐：直接使用全曲静音感知时间轴（不做重复分片）")
             for i, c in enumerate(coarse):
                 best[i] = (1.0, c)

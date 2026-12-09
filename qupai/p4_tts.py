@@ -109,7 +109,18 @@ def run(ctx: Context) -> dict:
         for lid in changed:
             line_slots = grouped[lid]
             text = "".join(s["char"] for s in line_slots)
-            target_s = sum(float(s["end"]) - float(s["start"]) for s in line_slots)
+            # 逐字目标时长来自 slots_new.json：字长不再全相等，TTS 应据此控时。
+            # 这里传的是「时长」，不是音高/旋律；音高仍只在 P6 由外部 f0 注入。
+            char_durations = [round(float(s["end"]) - float(s["start"]), 4)
+                              for s in line_slots]
+            target_s = sum(char_durations)
+            durations_json = tts_dir / f"line_{lid}_durations.json"
+            write_json(durations_json, {
+                "char_durations_s": char_durations,
+                "total_s": round(target_s, 4),
+                "note": "逐字目标时长（绝对秒）。可选输入：TTS 按此控时可让 P5 伸缩比接近 1；"
+                        "不是音高参数，旋律仍由 P6 外部 f0 注入。",
+            })
             out_wav = tts_dir / f"line_{lid}.wav"
             char_json = tts_dir / f"line_{lid}_chars.json"
             result: dict = {}
@@ -121,6 +132,8 @@ def run(ctx: Context) -> dict:
                     "line_id": lid, "out_dir": str(tts_dir),
                     "duration_hint_s": round(target_s, 3), "attempt": attempt,
                     "char_json": str(char_json),
+                    "char_durations_s": json.dumps(char_durations),
+                    "char_durations_json": str(durations_json),
                 }
                 params = {"expected_outputs": ["out_wav"]} if isinstance(tts, CommandAdapter) else {}
                 ctx.logger.info("TTS 第 %d 句（第 %d 次）：%s", lid, attempt, text)
