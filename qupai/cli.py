@@ -42,6 +42,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="qupai",
         description="曲牌 qupai：保旋律、保伴奏、换歌词、换音色的本地歌声改词流水线",
+        epilog="参数位置：--config / --song / --lyrics / --new-lyrics / --reference-voice / "
+               "--model-dir / --work-dir / --log-level / --version 必须写在 <stage> 之前；"
+               "--set / --skip / --force 以及 all 的 --tui 两边都可以写"
+               "（同一 --set 键写两次时靠后的生效）。\n"
+               "示例：qupai --config my.yaml p2 --set params.p2.char_duration_mode=uniform",
     )
     parser.add_argument("--config", default=os.environ.get("QUPAI_CONFIG"),
                         help="YAML 配置文件路径（也可用环境变量 QUPAI_CONFIG）")
@@ -59,19 +64,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-dir", dest="model_dir", default=None)
     parser.add_argument("--work-dir", dest="work_dir", default=None)
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
-                        help="覆盖任意配置键，可重复")
+                        help="覆盖任意配置键，可重复；也可写在 <stage> 之后")
+
+    def add_stage_args(p: argparse.ArgumentParser, *, with_tui: bool = False) -> None:
+        # SUPPRESS：子命令未显式给出时不要覆盖主解析器的全局 --skip/--force。
+        # --set 用独立的 dest=sub_set 再在 _collect_overrides 里合并，避免
+        # 「子解析器同名默认值把主解析器给的 --set 冲掉」；两处都给时后者优先。
+        p.add_argument("--skip", action="store_true", default=argparse.SUPPRESS)
+        p.add_argument("--force", action="store_true", default=argparse.SUPPRESS)
+        p.add_argument("--set", action="append", default=argparse.SUPPRESS,
+                       dest="sub_set", metavar="KEY=VALUE",
+                       help="覆盖任意配置键，可重复（等价于写在 <stage> 之前）")
+        if with_tui:
+            p.add_argument("--tui", action="store_true", default=argparse.SUPPRESS,
+                           dest="sub_tui",
+                           help="在 all 的 P5 之后插入交互式字级微调（需要 TTY）")
 
     sub = parser.add_subparsers(dest="stage", metavar="<stage>")
     for name in list(dict(STAGES)) + ["tui", "lyric-edit"]:
-        p = sub.add_parser(name, help=STAGE_HELP.get(name, ""))
-        # SUPPRESS：子命令未显式给出时不要覆盖主解析器的全局 --skip/--force
-        p.add_argument("--skip", action="store_true", default=argparse.SUPPRESS)
-        p.add_argument("--force", action="store_true", default=argparse.SUPPRESS)
-    p_all = sub.add_parser("all", help=STAGE_HELP["all"])
-    p_all.add_argument("--skip", action="store_true", default=argparse.SUPPRESS)
-    p_all.add_argument("--force", action="store_true", default=argparse.SUPPRESS)
-    sub.add_parser("validate", help=STAGE_HELP["validate"])
-    sub.add_parser("doctor", help=STAGE_HELP["doctor"])
+        add_stage_args(sub.add_parser(name, help=STAGE_HELP.get(name, "")))
+    add_stage_args(sub.add_parser("all", help=STAGE_HELP["all"]), with_tui=True)
+    add_stage_args(sub.add_parser("validate", help=STAGE_HELP["validate"]))
+    add_stage_args(sub.add_parser("doctor", help=STAGE_HELP["doctor"]))
     return parser
 
 
@@ -100,7 +114,10 @@ def _collect_overrides(args) -> dict:
         val = getattr(args, attr, None)
         if val:
             out[key] = val
-    for item in args.set or []:
+    # 主解析器（<stage> 之前）与子解析器（<stage> 之后）的 --set 合并；
+    # 同一键出现两次时后者覆盖前者，位置更靠近 stage 的优先级更高。
+    items = list(args.set or []) + list(getattr(args, "sub_set", []) or [])
+    for item in items:
         if "=" not in item:
             raise QupaiError(f"--set 需要 KEY=VALUE，实际：{item!r}",
                                  hint="例如 --set params.p6.mix_ratio=0.1")
@@ -162,7 +179,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     all_stages = stage == "all"
-    insert_tui = bool(getattr(args, "tui", False) or cfg.get("params.tui.auto_in_all", False))
+    insert_tui = bool(getattr(args, "tui", False) or getattr(args, "sub_tui", False)
+                      or cfg.get("params.tui.auto_in_all", False))
     try:
         results = run(cfg, stage=None if all_stages else stage, all_stages=all_stages,
                       skip=bool(getattr(args, "skip", False)),

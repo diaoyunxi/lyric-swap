@@ -4,6 +4,8 @@
 # 环境变量覆盖：QUPAI__INPUT__SONG、QUPAI__PARAMS__P6__MIX_RATIO 等（双下划线分层）。
 # CLI 覆盖：--song / --lyrics / --new-lyrics / --reference-voice / --model-dir / --work-dir，
 #          以及可重复的 --set key=value（如 --set params.p6.mix_ratio=0.1）。
+# 位置规则：上面这些路径/全局参数必须写在 <stage> 之前；--set / --skip / --force
+#          和 all 的 --tui 两边都能写；同一个 --set 键写两次时靠后的生效。
 
 input:
   song: null                    # str，必填：原曲音频路径（wav/flac/mp3，运行时统一转 44.1k）
@@ -24,7 +26,10 @@ input:
   char_timestamps: null         # str，可选：精确逐字时间戳 JSON 路径，绝对秒。
                                 # 格式 [[s1,e1],[s2,e2],...] 或 {"chars":[{"start":..,"end":..}, ...]}；
                                 # 条数必须严格等于原歌词字数（一字一槽，不自动截断/补字）。
-                                # 填了就**优先于一切自动猜测**，直接作为 slots 的时间轴。
+                                # 填了就**优先于一切自动猜测**，直接作为 slots 的时间轴，
+                                # P2 跳过对齐 adapter；此时 vocal_regions 只作审计、不参与时间轴。
+                                # 两个键同时填时会校验每个字是否落在某个活跃段内，矛盾会写 review.json
+                                # 并在 vocal_regions.json 的 char_timestamps_consistency 里列出明细。
                                 # 真实演唱每个字长短不同，成品应接强制对齐模型后填这个键。
 
 work_dir: work                  # str，默认 work：中间产物目录
@@ -55,6 +60,7 @@ params:
     vad_max_gap_s: 0.35         # float：VAD 最大合并空洞秒（更长的静音保持断开，不分配字）
     char_duration_mode: energy  # str：段内字长分配 energy（按时间+能量密度非均匀）| uniform（等分，做 A/B）
                                 #      字长不该全相等：拖长音/快字/气口会改变每字时长
+                                #      P2 粗对齐与 builtin 对齐回退（P4 的 TTS 没返回字级时间戳时）都读这组键
     char_duration_energy_alpha: 0.35
                                 # float：energy 模式里「时间」占比（0~1；越大越接近等分）
     char_duration_min_ratio: 0.45  # float：单字时长下限，相对段内均值（0.1~1）

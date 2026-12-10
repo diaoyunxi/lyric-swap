@@ -177,21 +177,43 @@ def run(ctx: Context) -> dict:
         # 字长统计不在此时落盘：后面还有精对齐与第二次单调修正，
         # 从最终 slots.json 生成才会与 --skip / doctor 看到的时间轴一致。
 
-        # 2) 精对齐：分片调用对齐 adapter，偏移量加回全局时间
-        align = build_adapter(ctx.cfg, "align", work)
-        chunked = bool(ctx.param("p2.chunked_align", True))
+        # 2) 精对齐：先决定「是否真的调用对齐 adapter / 是否分片」，再按需构建。
+        #    plan_chunks 对 f0 分片始终需要（f0 不因 exact / builtin 而跳过），
+        #    旧实现无条件打印「对齐切片 N 段」并构建 adapter，在 exact 注入或
+        #    builtin 时是误导日志 + 一次无用的后端构造。
+        backend_kind = str(ctx.cfg.get("backends.align.backend", "") or "")
+        use_align_adapter = exact is None and backend_kind != "builtin"
+        # builtin 与 coarse 用的是同一套静音感知算法。对切片再跑一次 VAD，
+        # 「该片字数」与「该片内活跃段时长」预算不一致，会把字挤成几毫秒
+        # （真歌上出现过 0.01s 槽位、P5 伸缩比 0.164）。builtin 直接用全曲
+        # 时间轴；只有真实对齐模型才有必要分片推理。
+        chunked = bool(ctx.param("p2.chunked_align", True)) and use_align_adapter
         chunk_s = float(ctx.param("p2.chunk_s", 30.0))
         overlap_s = float(ctx.param("p2.overlap_s", 2.0))
         chunks = plan_chunks(len(dry), sr, chunk_s, overlap_s, dry)
-        ctx.logger.info("对齐切片 %d 段（chunk=%.1fs overlap=%.1fs）", len(chunks), chunk_s, overlap_s)
+        align = build_adapter(ctx.cfg, "align", work) if use_align_adapter else None
+        if chunked:
+            ctx.logger.info("对齐分片 %d 段（chunk=%.1fs overlap=%.1fs）；f0 复用同一套切片",
+                            len(chunks), chunk_s, overlap_s)
+        else:
+            if exact is not None:
+                reason = "已注入精确逐字时间戳，跳过对齐 adapter"
+            elif backend_kind == "builtin":
+                reason = "builtin 对齐直接使用全曲静音感知时间轴"
+            else:
+                reason = "chunked_align=false，整曲单次对齐"
+            ctx.logger.info("对齐不分片：%s；f0 仍按 %d 段分片推理", reason, len(chunks))
+        align_audit = {
+            "called": use_align_adapter,
+            "chunked": chunked,
+            "backend": backend_kind or "(未配置)",
+            "reason": ("分片对齐" if chunked else
+                       "精确标注优先" if exact is not None else
+                       "builtin 全曲时间轴" if backend_kind == "builtin" else
+                       "整曲单次对齐"),
+        }
 
         best: dict[int, tuple[float, dict]] = {}
-        backend_kind = str(ctx.cfg.get("backends.align.backend", "") or "")
-        # builtin 与 coarse 用的是同一套静音感知算法。对切片再跑一次 VAD，
-        # 「该片字数」与「该片内活跃段时长」预算不一致，会把字挤成几毫秒
-        # （上一轮真歌上出现过 0.01s 槽位、P5 伸缩比 0.164）。builtin 直接
-        # 用全曲时间轴；只有真实对齐模型才有必要分片推理。
-        chunked = bool(ctx.param("p2.chunked_align", True)) and backend_kind != "builtin"
         active_s = sum(b - a for a, b in regions)
         coverage = active_s / max(len(dry) / sr, 1e-6)
         if coverage < 0.30 or coverage > 0.95:
@@ -207,6 +229,8 @@ def run(ctx: Context) -> dict:
             for i, c in enumerate(coarse):
                 best[i] = (1.0, c)
         elif not chunked:
+            if align is None:  # 防御：此分支只在 use_align_adapter=True 时可达
+                raise QupaiError("对齐适配器未构建", hint="检查 backends.align 配置与 P2 分片决策")
             ts = _align_chunk(align, work / "vocals_dry.wav", [c["char"] for c in flat], sr, work, "full")
             if len(ts) != len(flat):
                 raise QupaiError(
@@ -216,6 +240,8 @@ def run(ctx: Context) -> dict:
             for i, t in enumerate(ts):
                 best[i] = (1.0, t)
         else:
+            if align is None:  # 防御：此分支只在 use_align_adapter=True 时可达
+                raise QupaiError("对齐适配器未构建", hint="检查 backends.align 配置与 P2 分片决策")
             for ci, (cs, ce) in enumerate(chunks):
                 sel = [i for i, c in enumerate(coarse)
                        if coarse[i]["end"] > cs + 0.02 and coarse[i]["start"] < ce - 0.02]
@@ -357,6 +383,42 @@ def run(ctx: Context) -> dict:
         write_json(slots_p, slots)
         write_json(review_p, review)
 
+        # 4a) 一致性校验：同时给出精确字级时间戳与活跃段时，二者是否矛盾。
+        #     精确标注是权威时间轴，VAD / input.vocal_regions 只作审计与覆盖率
+        #     参考。旧实现两者矛盾时 P2 用 exact、审计文件却记着另一套，日志
+        #     自相矛盾；这里如实落盘 + 写 review，不静默也不误伤（VAD 本就是猜测）。
+        region_consistency: dict = {"checked": False}
+        if exact is not None:
+            tol = 0.02
+            outside = [
+                {"idx": i, "start": float(t["start"]), "end": float(t["end"])}
+                for i, t in enumerate(exact)
+                if not any(float(t["start"]) >= a - tol and float(t["end"]) <= b + tol
+                           for a, b in regions)
+            ]
+            region_consistency = {
+                "checked": True,
+                "regions_source": "input.vocal_regions (override)" if overridden else "auto_vad",
+                "authority": "input.char_timestamps",
+                "chars_outside_regions": len(outside),
+                "examples": outside[:5],
+                "used_for_timeline": False,
+                "note": "精确逐字时间戳优先于活跃段；活跃段仅用于审计/覆盖率，不参与时间轴。"
+                        "若两者矛盾，请修正 input.vocal_regions 或删除该键走自动 VAD。",
+            }
+            if outside:
+                ctx.logger.warning(
+                    "精确字级时间戳与活跃段不一致：%d/%d 字不落在任何活跃段内；"
+                    "以 input.char_timestamps 为准，活跃段仅作审计",
+                    len(outside), len(exact))
+                append_review(work, [{
+                    "type": "exact_regions_conflict", "line": None, "idx": None,
+                    "message": f"{len(outside)} 个精确字级槽位不落在 input.vocal_regions / 自动 VAD 的活跃段内",
+                    "suggestion": "时间轴以 input.char_timestamps 为准；修正活跃段标注，或删除 "
+                                  "input.vocal_regions 让程序自动做 VAD。明细见 vocal_regions.json 的 "
+                                  "char_timestamps_consistency",
+                }])
+
         # 4b) 字长统计从**最终 slots.json** 生成，并断言与 merged 时间轴一致。
         #     旧实现在精对齐/第二次单调修正之前算，注入精确时间戳或切片对齐
         #     回退时统计会与产物不符（doctor / --skip 读到的是错的来源标记）。
@@ -399,8 +461,12 @@ def run(ctx: Context) -> dict:
             "regions": [{"start": round(a, 4), "end": round(b, 4)} for a, b in regions],
             "char_durations": stats,
             "timeline_source": source,
+            "used_for_timeline": exact is None,
+            "align_adapter": align_audit,
+            "char_timestamps_consistency": region_consistency,
             "note": "字只分配到这些活跃段内；段间长静音不占字时间。单位绝对秒。"
-                    "精确注入 char_timestamps 时 VAD 结果仅作审计，不参与时间轴。",
+                    "精确注入 char_timestamps 时 VAD 结果仅作审计，不参与时间轴"
+                    "（used_for_timeline=false，align_adapter.called=false）。",
         })
         ctx.logger.info("字长：%s min/median/max = %.3f/%.3f/%.3fs（cv=%.3f，单调修正 coarse=%d merged=%d）",
                         stats["mode"], stats["min_s"], stats["median_s"],
@@ -412,6 +478,10 @@ def run(ctx: Context) -> dict:
                 "建议用 input.char_timestamps 注入强制对齐结果或人工标注", stats["cv"])
         info["char_duration_cv"] = stats["cv"]
         info["timeline_source"] = source
+        info["align_adapter"] = align_audit
+        info["regions_used_for_timeline"] = exact is None
+        if region_consistency["checked"]:
+            info["chars_outside_regions"] = region_consistency["chars_outside_regions"]
 
         # 5) 槽位预览：正弦叠加到伴奏，听边界是否卡准
         gain = float(ctx.param("p2.preview_gain", 0.25))

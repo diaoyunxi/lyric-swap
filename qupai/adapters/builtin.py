@@ -111,9 +111,19 @@ class BuiltinAlignAdapter(BaseAdapter):
             min_region_s=float(self.cfg.get("params.p2.vad_min_region_s", 0.4)),
             max_gap_s=float(self.cfg.get("params.p2.vad_max_gap_s", 0.35)),
         )
-        ts = align_chars_in_regions(audio, chars, sr, regions, hop_s) if regions else \
-            energy_align_chars(audio, chars, sr, hop_s)
-        logger.warning("使用内置静音感知对齐（无模型），字边界精度有限，建议接入强制对齐模型")
+        # 与 P2 coarse 使用同一组字长配置：这个 adapter 也是 P4 在 TTS 没返回
+        # 字级时间戳时的回退路径。旧实现没透传，导致 params.p2.char_duration_mode
+        # 对 P2 生效、对 P4 回退却不生效（「声明了只在一半路径接线」的假可调键）。
+        mode = str(self.cfg.get("params.p2.char_duration_mode", "energy") or "energy")
+        ts = align_chars_in_regions(
+            audio, chars, sr, regions, hop_s,
+            mode=mode,
+            energy_alpha=float(self.cfg.get("params.p2.char_duration_energy_alpha", 0.35)),
+            min_ratio=float(self.cfg.get("params.p2.char_duration_min_ratio", 0.45)),
+            max_ratio=float(self.cfg.get("params.p2.char_duration_max_ratio", 2.2)),
+        ) if regions else energy_align_chars(audio, chars, sr, hop_s)
+        logger.warning("使用内置静音感知对齐（无模型，字长模式=%s），字边界精度有限，"
+                       "建议接入强制对齐模型", mode)
         return {"chars": ts}
 
 

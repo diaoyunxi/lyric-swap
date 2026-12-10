@@ -113,7 +113,14 @@ qupai --config my.yaml p7
 
 qupai --config my.yaml --song path/to/song.wav --new-lyrics path/to/new.txt all
 qupai --config my.yaml --set params.p6.mix_ratio=0.2 p6
+qupai --config my.yaml p2 --set params.p2.char_duration_mode=uniform   # 也能写在 stage 之后
+qupai --config my.yaml --set params.p2.chunk_s=45 p2 --set params.p2.overlap_s=2
 ```
+
+**参数位置**：`--config` / `--song` / `--lyrics` / `--new-lyrics` / `--reference-voice` /
+`--model-dir` / `--work-dir` / `--log-level` 必须写在 `<stage>` 之前；
+`--set` / `--skip` / `--force` 以及 `all` 的 `--tui` 两边都能写。
+两处都给 `--set` 时按先后顺序合并，**靠后的覆盖同名键**。
 
 ## 交互式字级微调（TUI）
 
@@ -348,6 +355,8 @@ P3 遇到「字数不等 / 跨语言 / 整首全改」时，回退提示现在�
 | `input.instrumental` | str(path) | null | 伴奏文件，歌词编辑旁路 `mode=vocals` 用；不填则复用 `work/instrumental.wav` |
 | `input.vocals` | str(path) | null | 原唱人声，旁路做 A/B / 局部替换用；不填则复用 `work/vocals.wav` |
 | `input.weights` | list[str] | [] | 需校验存在的权重文件列表 |
+| `input.vocal_regions` | str(path) | null | 人声活跃段 JSON，绝对秒 `[[start,end],...]`；不填走自动 VAD。注入精确字级时间戳时它只作审计，不参与时间轴 |
+| `input.char_timestamps` | str(path) | null | 精确逐字时间戳 JSON，条数必须等于原歌词字数；**优先于一切自动猜测**，P2 直接采用并跳过对齐 adapter |
 | `work_dir` | str | `work` | 产物目录，相对配置文件解析 |
 | `sr` | int | 44100 | 必须是 44100 |
 | `log_level` | str | INFO | 日志级别 |
@@ -365,9 +374,17 @@ P3 遇到「字数不等 / 跨语言 / 整首全改」时，回退提示现在�
 | `f0.vibrato_min_hz` / `max_hz` | float | 4 / 8 | 颤音频率范围 |
 | `f0.vibrato_max_depth_st` | float | 1.0 | 颤音最大深度（半音） |
 | `f0.energy_floor` | float | 0.002 | 能量下限 |
-| `p2.chunk_s` / `overlap_s` | float | 30 / 2 | 长曲切片与重叠（默认值可调：`5<=chunk_s<=300`、`0<=overlap<chunk_s/2`） |
-| `p2.chunked_align` | bool | true | 是否分片对齐 |
+| `f0.octave_suppress` | bool | true | 内置 f0 候选阶段回落基频，专治整段一致倍频 |
+| `p2.chunk_s` / `overlap_s` | float | 30 / 2 | 长曲切片与重叠（默认值可调：`5<=chunk_s<=300`、`0<=overlap<chunk_s/2`）。**f0 始终分片**；对齐是否分片另见 `chunked_align` |
+| `p2.chunked_align` | bool | true | 是否分片对齐（仅对真实对齐模型生效；`builtin` 或注入 `char_timestamps` 时不分片、不调用 adapter） |
 | `p2.preview_gain` | float | 0.25 | 预览正弦增益 |
+| `p2.vad_percentile` | float | 35 | VAD 能量百分位（1~99，越低越容易判为有声） |
+| `p2.vad_min_region_s` | float | 0.4 | VAD 最短活跃段秒，更短的碎段丢弃 |
+| `p2.vad_max_gap_s` | float | 0.35 | VAD 最大合并空洞秒，更长的静音保持断开 |
+| `p2.char_duration_mode` | str | `energy` | 段内字长分配：`energy`（时间+能量密度非均匀）/ `uniform`（等分，做 A/B）。**P2 coarse 与 builtin 对齐回退（P4）都读它** |
+| `p2.char_duration_energy_alpha` | float | 0.35 | `energy` 模式里「时间」占比（0~1，越大越接近等分） |
+| `p2.char_duration_min_ratio` | float | 0.45 | 单字时长下限，相对段内均值 |
+| `p2.char_duration_max_ratio` | float | 2.2 | 单字时长上限，相对段内均值；必须大于下限 |
 | `p3.high_note_semitones` | float | 5 | 高音判定阈值 |
 | `p3.long_note_s` | float | 0.4 | 长音判定 |
 | `p3.pinyin_overrides` | dict | {} | 多音字拼音覆盖 |
@@ -375,6 +392,8 @@ P3 遇到「字数不等 / 跨语言 / 整首全改」时，回退提示现在�
 | `p4.max_attempts` | int | 2 | 单句最多合成次数 |
 | `p4.speech_min_s` / `speech_confidence` | float | 1.0 / 0.35 | 参考音频说话判定：最短分析时长 / 自相关置信度 |
 | `p4.speech_f0_hz` / `speech_max_stable_s` | float | 220 / 0.6 | 说话判定：中位 f0 上限 Hz / 最长稳定音秒（不是歌曲音高） |
+| `p4.check_dry_content` | bool | true | 干声内容体检，写 `work/tts_content_check.json` |
+| `p4.require_distinct_syllables` | bool | false | 体检不合格时非 0 退出（默认只告警，避免误伤真 TTS 的同音字） |
 | `p5.crossfade_ms` | float | 7 | 切字交叉淡化 |
 | `p5.cut_search_ms` | float | 20 | 切口搜索半径 |
 | `p5.stretch_min` / `max` | float | 0.8 / 1.25 | 伸缩比硬限制 |
@@ -383,6 +402,8 @@ P3 遇到「字数不等 / 跨语言 / 整首全改」时，回退提示现在�
 | `p6.mix_ratio` | float | 0.0 | 特征检索混合比，0~1 |
 | `p6.chunk_s` | float | 20 | SVC 分片长度 |
 | `p6.crossfade_ms` | float | 12 | 分片拼接淡化（0~50ms，已接线生效） |
+| `p6.check_acoustic_change` | bool | true | SVC 声学变化体检，写 `work/svc_effect_check.json` |
+| `p6.require_acoustic_change` | bool | false | 检出「复制冒充 SVC」时非 0 退出（默认告警并写质量报告） |
 | `tui.step_ms` | float | 5 | 左右键单步偏移毫秒（1~20） |
 | `tui.coarse_factor` | int | 5 | 粗调倍率（2~10） |
 | `tui.max_offset_ms` | float | 20 | 单字读音偏移上限毫秒（1~20） |
@@ -622,7 +643,11 @@ python -m pytest -q
     状态变化/旧格式边界、`doctor` 在 `exact_override` 时把 `align` 移出 blocking；
 12. 单调修正：倒退保持时长、连续边界不撑开、越界重分配、活跃段断言；
 13. e2e 收尾断言 `char_durations.json` 与最终 `slots.json` 的条数/cv 一致，
-    `align_boundaries.json` 的 `realized_*` 不再是名义值副本。
+    `align_boundaries.json` 的 `realized_*` 不再是名义值副本；
+14. B 组（`tests/test_group_b.py`）：字长参数在 builtin 对齐回退里确实透传（mock 捕获
+    kwargs + 端到端两种模式不同）、`--set` 写在 stage 之后/两处合并/靠后优先、
+    `validate`/`doctor`/`all --tui` 的子命令参数、精确注入与 builtin 都不构建 align adapter、
+    两个注入键一致/矛盾/自动 VAD 三种场景、README 与示例配置不漏键。
 
 ## 本次加固（相对初版）
 
@@ -703,6 +728,49 @@ P90 而非最大值，避免单个噪声点把整句判死。`aligned_manifest.j
 `align` 应从 blocking 移除。报告新增 `timeline_source` / `backend_weightless` /
 `weightless_timelines` / `timeline_exact_override` 四个字段；`weightless_backends` 仍如实记录
 backend 类型。文本报告会打印「时间轴：input.char_timestamps (exact_override)」。
+
+## 配置生效路径加固（B 组）
+
+A 组修的是「自检结果能不能信」，B 组修的是「配置项说了算不算」——
+五个问题都是**只在一半路径生效 / 日志与实际行为不符 / 文档没跟上**，
+全部零权重回归测试（`tests/test_group_b.py`）。
+
+**① 字长参数在所有对齐路径生效**
+`params.p2.char_duration_*` 原先只被 P2 粗对齐读取；`BuiltinAlignAdapter` 是 P4
+在 TTS 没返回字级时间戳时的回退入口，却完全没透传，`uniform` 在那一半路径里是死键。
+现在两条路径读同一组配置（mode / energy_alpha / min_ratio / max_ratio），
+并加 mock 捕获 kwargs 的测试——`test_no_phantom_config_keys` 只能扫「声明了没接线」，
+扫不到「只在一半路径接线」。
+
+**② `--set` 不再强制写在 `<stage>` 之前**
+`qupai --config my.yaml p2 --set params.p2.char_duration_mode=uniform` 现在可用；
+`--skip` / `--force` 以及 `all` 的 `--tui` 同样两边都能写。子解析器用独立
+`dest` + `SUPPRESS` 收集，再在 `_collect_overrides` 里合并，避免同名默认值把
+主解析器的 `--set` 冲掉；同一键出现两次时**靠后的优先**。
+`--config` / `--song` / `--lyrics` / `--new-lyrics` / `--reference-voice` /
+`--model-dir` / `--work-dir` / `--log-level` 仍须写在 `<stage>` 之前
+（`--help` 的 epilog 与快速开始一节都写明了）。
+
+**③ P2 分片决策提前，日志不再误导**
+旧实现无条件 `plan_chunks` + 打印「对齐切片 N 段」+ 构建 align adapter，
+即便注入了精确时间戳或用 `builtin`（这两种情况下对齐根本不分片、不调 adapter）。
+现在先算 `use_align_adapter / chunked`，只在真分片时构建 adapter 并打印；
+其余情况打印明确理由（`精确标注优先` / `builtin 全曲时间轴` / `整曲单次对齐`），
+并注明 **f0 始终按 N 段分片**。`vocal_regions.json` 新增
+`align_adapter` / `used_for_timeline` 两个审计字段，`state.json` 同步。
+
+**④ 两个注入键的一致性校验**
+`input.char_timestamps` 是权威时间轴，`input.vocal_regions`（或自动 VAD）只作审计。
+两者同时存在时逐字校验是否落在某个活跃段内：矛盾则打 warning、写
+`exact_regions_conflict` 到 `review.json`，并在 `vocal_regions.json` 的
+`char_timestamps_consistency` 里给出数量与样例；**时间轴仍以精确标注为准**，
+不硬失败（自动 VAD 本就是猜测，矛盾是预期内）。一致时 `checked=true`、
+`chars_outside_regions=0`，日志不再自相矛盾。
+
+**⑤ 配置项表格补齐**
+`input.vocal_regions` / `input.char_timestamps` 与 12 个 `params.*` 运行期键
+（字长 4 + VAD 3 + `f0.octave_suppress` + P4 体检 2 + P6 体检 2）全部进
+README 表格与 `config.example.yaml`；加文档同步测试，键名漏写会让 CI 红。
 
 ## 通用质量保障（不针对任何具体歌曲）
 

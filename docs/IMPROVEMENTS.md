@@ -266,3 +266,44 @@ P4 管「有没有字」，P6 管「有没有真的转换」，两者不是同�
 **自检**：`pytest -q` **117 passed**（新增 `tests/test_group_a.py` 14 项 + `test_align.py`
 3 项 + e2e 收尾断言），`compileall` 通过。测试全部零权重，覆盖可测/不可测起音、
 P90 超阈值确实非 0 退出、P4 时间戳契约、`--skip` 五类拒绝场景、`doctor` 两种时间轴来源。
+
+---
+
+## 第十一节：配置生效路径加固（B 组）
+
+代码评审列出的 B 组五项，与「接入什么模型」无关，全是配置只在半数路径生效、
+日志与实际行为不符、文档没跟上。本轮全部修复，不含歌曲名、路径或写死时间。
+
+| # | 旧问题 | 修复 |
+| --- | --- | --- |
+| B1 | `BuiltinAlignAdapter`（P4 的 TTS 字级时间戳回退入口）没透传 `char_duration_*`，`uniform` 在那条路径是死键 | 与 P2 coarse 读同一组 `mode/energy_alpha/min_ratio/max_ratio`；新增 mock 捕获 kwargs 的测试，补上「只在一半路径接线」这类 `test_no_phantom_config_keys` 扫不到的漏洞 |
+| B2 | `--set` 只注册在主解析器，`p2 --set k=v` 报 `unrecognized arguments` | 所有子解析器（含 `validate`/`doctor`）用独立 `dest=sub_set` + `SUPPRESS` 收集后合并，`--skip`/`--force`/`all --tui` 同理；同一键靠后优先；`--help` epilog 与 README 写明其余全局参数仍须在 stage 之前 |
+| B3 | P2 无条件打印「对齐切片 N 段」并构建 align adapter，即使 exact 注入 / builtin 时对齐根本不分片 | 决策提前到 `use_align_adapter/chunked`；只在真分片时构建与打印；其余情况给明确理由并注明 f0 仍分片；`vocal_regions.json` / `state.json` 落 `align_adapter`、`used_for_timeline` 审计字段 |
+| B4 | `char_timestamps` 与 `vocal_regions` 同时注入且矛盾时，P2 用 exact 但审计文件记另一套 | 逐字校验是否落在活跃段内；矛盾写 warning + `exact_regions_conflict` review + `char_timestamps_consistency` 明细；以精确标注为权威，不硬失败（自动 VAD 本就是猜测） |
+| B5 | README 配置项表格缺 14 个运行期键，用户以表格为准就找不到 | 全局表补 2 个 input 注入键，阶段参数表补 12 个 `params.*` 键；加文档同步测试，漏键即 CI 红 |
+
+**真歌复跑（239.36s / 263 槽位 / 改 2 句各 8 字，commit ddc7cfc 之后）**
+
+- `all --force` exit=0；日志从误导性的「对齐切片 5 段」改为
+  `对齐不分片：builtin 对齐直接使用全曲静音感知时间轴；f0 仍按 5 段分片推理`；
+  `vocal_regions.json` 记 `align_adapter.called=false / reason=builtin 全曲时间轴`、
+  `used_for_timeline=true`。
+- `p2 --force --set params.p2.char_duration_mode=uniform`（`--set` 写在 stage 后）
+  → `char_durations.json` 的 `mode=uniform`、cv 从 0.1205 降到 0.0278；
+  随后用原 energy 配置跑 `--skip`，A 组的来源校验正确报
+  「时间轴来源 'uniform' 与当前配置 'energy' 不一致」并拒绝复用（A/B 联动生效）。
+- `config_exact.yaml`（精确注入 263 条 + 继承的 vocal_regions）跑 P2：
+  日志 `对齐不分片：已注入精确逐字时间戳，跳过对齐 adapter`，
+  `align_adapter.called=false / reason=精确标注优先`、`used_for_timeline=false`，
+  一致性检查 `checked=true / chars_outside_regions=0`。
+- 另造矛盾配置（活跃段只覆盖 24~26s）跑 P2：`261/263 字不落在任何活跃段内` 的
+  warning、`exact_regions_conflict` 写入 review、明细含前 5 个样例；
+  `slots.json` 首末字仍是 24.015 / 202.985s（精确标注为权威）。
+- `all --force` 恢复后 `all --skip` 七阶段全复用；`validate --set ...` 与
+  `doctor --set ...` 均 exit=0；`all --tui` 写在 stage 后正确报「需要终端 TTY」
+  而非参数错误。
+
+**自检**：`pytest -q` **134 passed**（新增 `tests/test_group_b.py` 17 项），
+`compileall` 通过。B1 特意用 mock 捕获 kwargs 而非间接看 cv——
+`align_chars_in_regions` 后续会把边界吸附到低能量点，会把非均匀分配部分抹平，
+用统计值判断「参数有没有接线」并不可靠。
