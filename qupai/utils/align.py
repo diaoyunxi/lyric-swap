@@ -368,19 +368,93 @@ def load_vocal_regions_override(cfg, song_duration_s: float) -> list[tuple[float
     return out
 
 
-def enforce_monotonic(items: list[dict], gap: float = 0.01) -> list[dict]:
-    """强制时间戳单调递增：倒退则设为上一个 end + gap。原地修改并返回。"""
-    prev_end = -1.0
-    for it in items:
-        start = float(it["start"])
-        end = float(it["end"])
-        if start < prev_end:
-            start = prev_end + gap
-        if end <= start:
-            end = start + gap
-        it["start"] = round(start, 4)
-        it["end"] = round(end, 4)
-        prev_end = end
+def enforce_monotonic(items: list[dict], gap: float = 0.01, *,
+                      upper_bound: float | None = None,
+                      regions: list[tuple[float, float]] | None = None,
+                      min_duration_s: float | None = None,
+                      corrections: list[dict] | None = None) -> list[dict]:
+    """强制时间戳单调递增，同时保持每字时长、不越出歌曲/活跃段。
+
+    旧实现把倒退的 start 推到 prev_end+gap 却保留原 end，会把该字压成
+    10ms 并连锁把后面所有字挤到歌曲之外。这里改为：
+
+      1. 倒退时**整体平移该字**（start 与 end 同时后移，时长不变）；
+      2. 若结果越过 upper_bound，把全部区间按原时长比例重分配到
+         [first_start, upper_bound]，保留 gap 间隔，保证总量守恒；
+      3. 给了 regions 时，断言每个字完整落在某个活跃段内，否则抛清晰异常；
+      4. 修正明细写进 corrections（out 参数），供 P2 落盘审计。
+
+    regions 只应用于「自动猜测」的时间轴；精确注入的标注是权威数据，
+    不应被 VAD 结果反向约束（调用方传 None 即可）。
+    """
+    if not items:
+        return items
+    n = len(items)
+    min_dur = float(min_duration_s) if min_duration_s is not None else gap
+    min_dur = max(min_dur, 1e-4)
+    orig = [(float(it["start"]), float(it["end"])) for it in items]
+    durs = [max(min_dur, e - s) for s, e in orig]
+
+    first_start = orig[0][0]
+    starts: list[float] = []
+    ends: list[float] = []
+    cursor = first_start
+    for i, (s, _e) in enumerate(orig):
+        if i == 0:
+            st = s
+        elif s < cursor - 1e-9:
+            # 只有真正倒退/重叠才推到 cursor+gap；相邻字 start == 上一条 end
+            # 是合法的连续边界，不能无条件塞 0.01s 间隙把末尾撑出活跃段
+            st = cursor + gap
+        else:
+            st = s
+        en = st + durs[i]
+        starts.append(st)
+        ends.append(en)
+        cursor = en
+
+    # 越过上界：整体重分配，保持单调与相对时长比例
+    if upper_bound is not None and ends[-1] > upper_bound + 1e-9:
+        free = upper_bound - first_start - gap * (n - 1)
+        if free <= n * min_dur * 0.5:
+            raise QupaiError(
+                f"槽位总时长超过可用时间：{n} 字 / 可用 {free:.3f}s / 上界 {upper_bound:.3f}s",
+                hint="检查对齐结果与歌曲时长是否匹配；必要时用 input.char_timestamps 注入标注",
+            )
+        total = sum(durs)
+        scaled = [max(min_dur * 0.5, free * d / total) for d in durs]
+        k = free / sum(scaled)
+        scaled = [d * k for d in scaled]
+        cursor = first_start
+        for i, d in enumerate(scaled):
+            starts[i] = cursor
+            ends[i] = cursor + d
+            cursor = ends[i] + gap
+        if corrections is not None:
+            corrections.append({"action": "rescale_to_upper_bound",
+                                "from_end": round(orig[-1][1], 4),
+                                "upper_bound": round(upper_bound, 4),
+                                "chars": n})
+
+    for i, (it, st, en) in enumerate(zip(items, starts, ends)):
+        if corrections is not None and (abs(st - orig[i][0]) > 1e-6
+                                        or abs(en - orig[i][1]) > 1e-6):
+            corrections.append({"idx": i, "from": [round(orig[i][0], 4), round(orig[i][1], 4)],
+                                "to": [round(st, 4), round(en, 4)],
+                                "action": "shift" if abs((en - st) - (orig[i][1] - orig[i][0])) < 1e-6
+                                else "rescale"})
+        it["start"] = round(st, 4)
+        it["end"] = round(en, 4)
+
+    if regions:
+        tol = 0.02
+        for i, (st, en) in enumerate(zip(starts, ends)):
+            if not any(st >= a - tol and en <= b + tol for a, b in regions):
+                raise QupaiError(
+                    f"槽位 idx={i} [{st:.3f}, {en:.3f}] 未完整落在任何活跃段内",
+                    hint="检查 input.vocal_regions / 自动 VAD 阈值；或改用 "
+                         "input.char_timestamps 注入精确标注后重跑 P2",
+                )
     return items
 
 
@@ -401,6 +475,90 @@ def boundary_error_ms(audio: np.ndarray, slots: list[dict], sr: int,
     """检测到的字边界与 slots 声明边界的误差（毫秒，绝对值）。"""
     detected = detect_char_boundaries(audio, slots, sr, search_ms)
     return [abs(d - float(s["start"])) * 1000.0 for d, s in zip(detected, slots)]
+
+
+def measure_onset_offsets(audio: np.ndarray, slots: list[dict], sr: int,
+                          search_ms: float = 45.0) -> list[dict]:
+    """对**成品音频**逐字测「起音跃变」，返回可落盘的审计记录。
+
+    不用「窗口内找能量最低点」：句首字左侧是静音、中间字两侧都有声，
+    低能量点会直接落到搜索半径边缘，误差被半径主导（旧实现的漏洞）。
+
+    这里只在**左右能量有明显落差**时判定为可测（measurable=True）：
+      left  = 名义起点前 5ms 以上，right = 名义起点后 5ms 以上
+      el < 0.55 * er 且 er > 0  → 存在起音跃变，取包络首次越过中值的位置
+    连续有声/恒定音量/全静音的槽位判为不可测，**不把名义值当实测值**。
+    调用方必须对不可测情况明确告警，不得静默当作通过。
+    """
+    x = to_mono(audio)
+    rad = max(1, int(round(search_ms * sr / 1000.0)))
+    win = max(16, int(round(0.005 * sr)))  # 5ms 滑动窗
+    out: list[dict] = []
+    for s in slots:
+        nominal = float(s["start"])
+        c = int(round(nominal * sr))
+        lo, hi = max(0, c - rad), min(len(x), c + rad)
+        seg = x[lo:hi]
+        rec: dict = {
+            "idx": s.get("idx"),
+            "expected_start": round(nominal, 6),
+            "realized_start": None,
+            "onset_error_ms": None,
+            "onset_measurable": False,
+            "method": "energy_rise",
+        }
+        if seg.size >= 4 * win:
+            mid = max(win, min(c - lo, len(seg) - win))
+            left = seg[:max(0, mid - win)]
+            right = seg[min(len(seg), mid + win):]
+            if left.size and right.size:
+                el = float(np.sqrt(np.mean(left ** 2)))
+                er = float(np.sqrt(np.mean(right ** 2)))
+                if er > 1e-5 and el < 0.55 * er:
+                    thr = el + 0.5 * (er - el)
+                    env = np.sqrt(np.convolve(seg ** 2, np.ones(win) / win, mode="same"))
+                    k = int(np.argmax(env >= thr))
+                    if 0 <= k < len(env):
+                        t = (lo + k) / sr
+                        rec["realized_start"] = round(t, 6)
+                        rec["onset_error_ms"] = round(abs(t - nominal) * 1000.0, 3)
+                        rec["onset_measurable"] = True
+        out.append(rec)
+    return out
+
+
+def validate_tts_char_timestamps(chars: list[dict], n_slots: int, line_id: int) -> None:
+    """交叉校验：P4 返回的字级时间戳必须能一一对应到槽位。
+
+    这是确定性的契约校验（不依赖听感启发式）：数量相等、严格单调、
+    每字非空、整句首尾覆盖。用它替代「把名义边界抄一遍当实测」。
+    """
+    if not isinstance(chars, list) or len(chars) != n_slots:
+        raise QupaiError(
+            f"第 {line_id} 句 P4 字级时间戳 {len(chars) if isinstance(chars, list) else '非数组'} 条，"
+            f"槽位 {n_slots} 个",
+            hint="检查 TTS adapter 是否按输入文本逐字返回 {char,start,end}；必要时重跑 P4",
+        )
+    prev = -1.0
+    for i, c in enumerate(chars):
+        try:
+            a, b = float(c["start"]), float(c["end"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise QupaiError(
+                f"第 {line_id} 句字级时间戳[{i}] 缺 start/end 或非数值",
+                hint="应为绝对秒数值（相对该句 TTS 音频）",
+            ) from exc
+        if not (0.0 <= a < b):
+            raise QupaiError(
+                f"第 {line_id} 句字级时间戳[{i}] = [{a}, {b}] 非法",
+                hint="每字必须 start < end 且 >= 0；单位绝对秒",
+            )
+        if a < prev - 1e-9:
+            raise QupaiError(
+                f"第 {line_id} 句字级时间戳[{i}] 与前一字倒退/重叠",
+                hint="字级时间戳必须按时间单调递增，一字一槽",
+            )
+        prev = b
 
 
 def _dtw(cost: np.ndarray, band: int) -> list[tuple[int, int]]:

@@ -230,3 +230,39 @@ P4 管「有没有字」，P6 管「有没有真的转换」，两者不是同�
 `uniform` <0.02，且单调 / 总和守恒 / 不越活跃段；`char_timestamps` 数量不等、
 区间倒退、非法 JSON 三类错误；`{char_durations_json}` 不被误判为音高参数而
 `{pitch}` 仍被拦。
+
+---
+
+## 第十节：契约与自检加固（A 组）
+
+代码评审后列出的 A 组五项，都是「自检结果能不能信」的问题，与接入什么模型无关。
+本轮全部修复并推送；不含歌曲名、路径或写死时间。
+
+| # | 旧问题 | 修复 |
+| --- | --- | --- |
+| A1 | `align_boundaries.json` 的 `realized_*` 抄名义值、`error_ms` 装切口偏移，30ms 断言实际没生效 | 双契约：`cut_shift_ms ≤5ms` 确定性硬断言 + 对成品波形实测起音跃变的 `onset_error_ms`（P90 ≤30ms 硬断言）；不可测槽位标 `null` 并写 `boundary_unmeasurable`，不伪装通过 |
+| A2 | `enforce_monotonic` 倒退时把字压成 10ms 并连锁挤出歌曲 | 整体平移保持时长 → 越界按比例重分配 → 活跃段断言；修正明细落 `monotonic_corrections` |
+| A3 | `char_durations.json` 在第二次单调修正/精对齐**之前**算，与最终 `slots.json` 可能不一致 | 改为从最终 slots 生成，并加条数 + 逐条时间一致性断言 |
+| A4 | `--skip` 不检查新增产物，改了配置也静默复用旧时间轴 | 新增必需产物清单；校验 `mode` / `count` / override 状态 / `vocal_regions.source` / boundaries 格式，任一不符即重跑该阶段 |
+| A5 | `doctor` 只看 backend 类型，精确注入时间轴时仍把 `align` 列为 blocking | 拆 `backend_weightless` 与 `timeline_source`；`exact_override` 时移出 blocking 并注明「未调用对齐 adapter」 |
+
+**A1 的实现取舍（重要）**：第一版直接用「窗口内找能量最低点」测起音，在真歌上 P90 顶到
+搜索半径 45ms、E2E 直接失败——句首字左侧是静音、中间字两侧都有声，低能量点必然落到
+窗口边缘，误差被半径主导。改为**能量起音跃变 + 可测性透明**：只有 `left < 0.55*right`
+（名义起点前 5ms 以上 vs 后 5ms 以上）才判定可测，取包络首次越过中值的位置；恒定音量、
+连续有声、全静音一律标不可测。可测槽位 ≥3 才执行 P90 硬断言，否则写 review + warning
+明确「断言未生效」。这样既不误伤纯音冒烟测试，也不把「测不出来」包装成「通过」。
+另加 `validate_tts_char_timestamps` 做确定性交叉校验（数量/单调/区间合法性），
+替代「用名义值自证」的那部分。
+
+**真歌复跑（commit 6397d84 之后）**：239.36s 全曲、263 槽位、改 2 句 8+8 字，
+`all --force` exit=0；P5 `onset_measurable_ratio=1.0`、`onset_p90_ms=24.037ms`、
+`max_onset_error_ms=26.687ms`、`max_cut_shift_ms=4.989ms`（双硬断言均生效）。
+`--skip` 七阶段全复用；原配置 `doctor` → `demo_only` / `时间轴：auto_guess`；
+另建 `input.char_timestamps` 精确注入配置跑 P2 后，`doctor` 的 blocking 从
+`[separate, align, f0, svc_passthrough]` 变为 `[separate, f0]`，`align` 标注
+`input.char_timestamps (exact_override)`。
+
+**自检**：`pytest -q` **117 passed**（新增 `tests/test_group_a.py` 14 项 + `test_align.py`
+3 项 + e2e 收尾断言），`compileall` 通过。测试全部零权重，覆盖可测/不可测起音、
+P90 超阈值确实非 0 退出、P4 时间戳契约、`--skip` 五类拒绝场景、`doctor` 两种时间轴来源。

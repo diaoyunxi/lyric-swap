@@ -15,7 +15,8 @@ from .schema import validate_new_slots, validate_review, validate_slots
 
 ARTIFACTS: dict[str, tuple[str, ...]] = {
     "p1": ("instrumental.wav", "vocals.wav", "vocals_dry.wav"),
-    "p2": ("slots.json", "review.json", "slots_preview.wav"),
+    "p2": ("slots.json", "review.json", "slots_preview.wav",
+           "char_durations.json", "vocal_regions.json"),
     "p3": ("slots_new.json", "changed_lines.json"),
     "p4": ("tts_dry.wav", "tts_manifest.json"),
     "p5": ("aligned_dry.wav", "aligned_dry.p5.wav", "aligned_manifest.json", "align_boundaries.json"),
@@ -26,12 +27,32 @@ ARTIFACTS: dict[str, tuple[str, ...]] = {
     "p7": ("final.wav", "ab_compare.wav"),
 }
 
+# 复用前必须存在的文件。缺了就拒绝 --skip 并触发重跑该阶段：
+# 阶段自身的 skip 判断通常只看一两个主产物，新增的审计文件缺了不会被重新生成。
+REQUIRED: dict[str, tuple[str, ...]] = {
+    "p1": ("instrumental.wav", "vocals.wav", "vocals_dry.wav"),
+    "p2": ("slots.json", "review.json", "slots_preview.wav",
+           "char_durations.json", "vocal_regions.json"),
+    "p3": ("slots_new.json", "changed_lines.json"),
+    "p4": ("tts_dry.wav", "tts_manifest.json"),
+    "p5": ("aligned_dry.wav", "aligned_dry.p5.wav", "aligned_manifest.json", "align_boundaries.json"),
+    "tui": ("tui_offsets.json", "aligned_dry.wav"),
+    "lyric-edit": ("final.wav", "lyric_edit_manifest.json"),
+    "p6": ("vocals_new.wav",),
+    "p7": ("final.wav", "ab_compare.wav"),
+}
+
 
 def validate_stage_artifacts(stage: str, work: str | Path, cfg: Any) -> list[str]:
-    """返回问题列表；空列表表示可安全复用。缺文件由阶段自身处理，这里只校验已存在的产物。"""
+    """返回问题列表；空列表表示可安全复用。缺必需产物也在此拦下（触发重跑）。"""
     work = Path(work)
     sr = int(cfg.get("sr", 44100))
     problems: list[str] = []
+    for name in REQUIRED.get(stage, ()):
+        if not (work / name).exists():
+            problems.append(
+                f"{stage}: 缺产物 {name}；--skip 不能复用不完整产物，应重跑该阶段"
+                f"（`qupai --config <cfg> {stage} --force`）")
     for name in ARTIFACTS.get(stage, ()):
         p = work / name
         if not p.exists():
@@ -86,6 +107,47 @@ def _check_json(work: Path, name: str, p: Path, problems: list[str],
             problems.append(f"review.json 结构校验失败：{exc}")
     if name == "changed_lines.json" and not isinstance(data, list):
         problems.append("changed_lines.json 必须是句 id 数组")
+    if name == "char_durations.json":
+        # 时间轴来源必须与当前 config 一致：改了字长模式 / 新填了精确时间戳，
+        # 旧 slots.json 不能静默复用（它是另一套时间轴生成的）。
+        if not isinstance(data, dict):
+            problems.append("char_durations.json 顶层必须是对象")
+        else:
+            has_exact = bool(cfg is not None and cfg.get("input.char_timestamps"))
+            want = ("exact_override" if has_exact else
+                    str((cfg.get("params.p2.char_duration_mode", "energy")
+                         if cfg is not None else "energy") or "energy"))
+            got = str(data.get("mode", "") or "")
+            if got != want:
+                problems.append(
+                    f"char_durations.json 时间轴来源 {got!r} 与当前配置 {want!r} 不一致；"
+                    "应重跑 P2（`qupai --config <cfg> p2 --force`）")
+            if (work / "slots.json").exists():
+                try:
+                    slots = json.loads((work / "slots.json").read_text(encoding="utf-8"))
+                    if isinstance(slots, list) and int(data.get("count", -1)) != len(slots):
+                        problems.append(
+                            f"char_durations.json 记录 {data.get('count')} 字，"
+                            f"slots.json 有 {len(slots)} 字；应重跑 P2")
+                except Exception as exc:  # noqa: BLE001
+                    problems.append(f"char_durations.json 无法与 slots.json 交叉校验：{exc}")
+    if name == "vocal_regions.json":
+        if not isinstance(data, dict):
+            problems.append("vocal_regions.json 顶层必须是对象")
+        else:
+            has_override = bool(cfg is not None and cfg.get("input.vocal_regions"))
+            got_override = "override" in str(data.get("source", "") or "")
+            if has_override != got_override:
+                problems.append(
+                    "vocal_regions.json 的活跃段来源（override / auto_vad）与当前配置不一致；"
+                    "应重跑 P2")
+    if name == "align_boundaries.json":
+        items = data if isinstance(data, list) else []
+        if items and not all(isinstance(b, dict) and "onset_error_ms" in b
+                             and "realized_start" in b for b in items):
+            problems.append(
+                "align_boundaries.json 是旧格式（缺实测 onset_error_ms / realized_start）；"
+                "应重跑 P5 生成可审计边界")
     if name == "tui_offsets.json":
         try:
             from ..tui_model import parse_offsets, rows_from_slots

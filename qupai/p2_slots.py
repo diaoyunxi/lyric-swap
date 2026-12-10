@@ -164,41 +164,18 @@ def run(ctx: Context) -> dict:
                 dry, [c["char"] for c in flat], sr, regions, hop_s,
                 mode=mode, energy_alpha=alpha, min_ratio=min_r, max_ratio=max_r)
             source = f"auto:{mode}"
-        coarse = enforce_monotonic(coarse)
-
-        durs = np.asarray([float(c["end"]) - float(c["start"]) for c in coarse])
-        stats = {
-            "source": source,
-            "mode": mode if exact is None else "exact_override",
-            "count": int(durs.size),
-            "min_s": round(float(np.min(durs)), 4) if durs.size else 0.0,
-            "median_s": round(float(np.median(durs)), 4) if durs.size else 0.0,
-            "max_s": round(float(np.max(durs)), 4) if durs.size else 0.0,
-            "std_s": round(float(np.std(durs)), 4) if durs.size else 0.0,
-            "cv": round(float(np.std(durs) / max(float(np.mean(durs)), 1e-9)), 4) if durs.size else 0.0,
-            "note": "字长不应全相等：拖长音/快字/气口会改变每字时长。"
-                    "exact_override 来自运行时标注；energy/uniform 都是无权重猜测，"
-                    "成品应接字级强制对齐模型。",
-        }
-        write_json(work / "char_durations.json", stats)
-        write_json(work / "vocal_regions.json", {
-            "source": "input.vocal_regions (override)" if overridden else "auto_vad",
-            "params": vad,
-            "song_s": round(len(dry) / sr, 3),
-            "total_active_s": round(sum(b - a for a, b in regions), 3),
-            "regions": [{"start": round(a, 4), "end": round(b, 4)} for a, b in regions],
-            "char_durations": stats,
-            "note": "字只分配到这些活跃段内；段间长静音不占字时间。单位绝对秒。",
-        })
+        # 倒退修正必须保持时长、不越出歌曲，并断言自动时间轴仍落在活跃段内。
+        # 精确注入的标注是权威数据，不被 VAD 结果反向约束。
+        coarse_corrections: list[dict] = []
+        coarse = enforce_monotonic(
+            coarse, gap=0.01, upper_bound=len(dry) / sr,
+            regions=regions if exact is None else None,
+            corrections=coarse_corrections,
+        )
         ctx.logger.info("VAD：%d 段活跃区 / 共 %.2fs（全曲 %.2fs）",
                         len(regions), sum(b - a for a, b in regions), len(dry) / sr)
-        ctx.logger.info("字长：%s min/median/max = %.3f/%.3f/%.3fs（cv=%.3f）",
-                        stats["mode"], stats["min_s"], stats["median_s"],
-                        stats["max_s"], stats["cv"])
-        if exact is None and stats["cv"] < 0.01:
-            ctx.logger.warning(
-                "所有字时长几乎完全相同（cv=%.4f），这是无权重猜测而非真实演唱节奏；"
-                "建议用 input.char_timestamps 注入强制对齐结果或人工标注", stats["cv"])
+        # 字长统计不在此时落盘：后面还有精对齐与第二次单调修正，
+        # 从最终 slots.json 生成才会与 --skip / doctor 看到的时间轴一致。
 
         # 2) 精对齐：分片调用对齐 adapter，偏移量加回全局时间
         align = build_adapter(ctx.cfg, "align", work)
@@ -275,7 +252,10 @@ def run(ctx: Context) -> dict:
             t = best.get(i, (0.0, coarse[i]))[1]
             merged.append({"line": int(c["line"]), "char": c["char"],
                            "start": float(t["start"]), "end": float(t["end"])})
-        enforce_monotonic(merged, gap=0.01)
+        merged_corrections: list[dict] = []
+        # merged 可能来自外部对齐模型，不施加 VAD regions 断言，但仍需不越出歌曲总长
+        enforce_monotonic(merged, gap=0.01, upper_bound=len(dry) / sr,
+                          corrections=merged_corrections)
 
         # 3) f0：分片推理并按帧偏移拼回整曲
         fadapter = build_adapter(ctx.cfg, "f0", work)
@@ -376,6 +356,62 @@ def run(ctx: Context) -> dict:
 
         write_json(slots_p, slots)
         write_json(review_p, review)
+
+        # 4b) 字长统计从**最终 slots.json** 生成，并断言与 merged 时间轴一致。
+        #     旧实现在精对齐/第二次单调修正之前算，注入精确时间戳或切片对齐
+        #     回退时统计会与产物不符（doctor / --skip 读到的是错的来源标记）。
+        if len(slots) != len(merged):
+            raise QupaiError(
+                f"最终槽位数 {len(slots)} 与对齐结果 {len(merged)} 不一致",
+                hint="这是内部一致性错误；重跑 P2，或检查对齐 adapter 是否返回了全部字",
+            )
+        for s, c in zip(slots, merged):
+            if (abs(float(s["start"]) - round(float(c["start"]), 4)) > 1e-6
+                    or abs(float(s["end"]) - round(float(c["end"]), 4)) > 1e-6):
+                raise QupaiError(
+                    f"字长统计与最终 slots 时间轴不一致（idx={s['idx']}）",
+                    hint="重跑 P2；不要手工改 slots.json 的时间字段后直接复用",
+                )
+        durs = np.asarray([float(s["end"]) - float(s["start"]) for s in slots])
+        stats = {
+            "source": source,
+            "mode": mode if exact is None else "exact_override",
+            "count": int(durs.size),
+            "min_s": round(float(np.min(durs)), 4) if durs.size else 0.0,
+            "median_s": round(float(np.median(durs)), 4) if durs.size else 0.0,
+            "max_s": round(float(np.max(durs)), 4) if durs.size else 0.0,
+            "std_s": round(float(np.std(durs)), 4) if durs.size else 0.0,
+            "cv": round(float(np.std(durs) / max(float(np.mean(durs)), 1e-9)), 4) if durs.size else 0.0,
+            "monotonic_corrections": {
+                "coarse": len(coarse_corrections),
+                "merged": len(merged_corrections),
+            },
+            "note": "字长不应全相等：拖长音/快字/气口会改变每字时长。"
+                    "exact_override 来自运行时标注；energy/uniform 都是无权重猜测，"
+                    "成品应接字级强制对齐模型。统计取自最终 slots.json。",
+        }
+        write_json(work / "char_durations.json", stats)
+        write_json(work / "vocal_regions.json", {
+            "source": "input.vocal_regions (override)" if overridden else "auto_vad",
+            "params": vad,
+            "song_s": round(len(dry) / sr, 3),
+            "total_active_s": round(sum(b - a for a, b in regions), 3),
+            "regions": [{"start": round(a, 4), "end": round(b, 4)} for a, b in regions],
+            "char_durations": stats,
+            "timeline_source": source,
+            "note": "字只分配到这些活跃段内；段间长静音不占字时间。单位绝对秒。"
+                    "精确注入 char_timestamps 时 VAD 结果仅作审计，不参与时间轴。",
+        })
+        ctx.logger.info("字长：%s min/median/max = %.3f/%.3f/%.3fs（cv=%.3f，单调修正 coarse=%d merged=%d）",
+                        stats["mode"], stats["min_s"], stats["median_s"],
+                        stats["max_s"], stats["cv"],
+                        len(coarse_corrections), len(merged_corrections))
+        if exact is None and stats["cv"] < 0.01:
+            ctx.logger.warning(
+                "所有字时长几乎完全相同（cv=%.4f），这是无权重猜测而非真实演唱节奏；"
+                "建议用 input.char_timestamps 注入强制对齐结果或人工标注", stats["cv"])
+        info["char_duration_cv"] = stats["cv"]
+        info["timeline_source"] = source
 
         # 5) 槽位预览：正弦叠加到伴奏，听边界是否卡准
         gain = float(ctx.param("p2.preview_gain", 0.25))

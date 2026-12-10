@@ -63,3 +63,27 @@ def test_full_pipeline_with_fake_backends(tmp_path):
     assert sr == 44100
     assert len(data) == len(sf.read(work / "instrumental.wav")[0])
     assert np.max(np.abs(data)) < 1.0
+
+    # A3：字长统计必须取自最终 slots.json，而不是 coarse 中间态
+    import json
+
+    slots = json.loads((work / "slots.json").read_text(encoding="utf-8"))
+    cd = json.loads((work / "char_durations.json").read_text(encoding="utf-8"))
+    durs = np.asarray([s["end"] - s["start"] for s in slots])
+    assert cd["count"] == len(slots)
+    assert abs(cd["cv"] - round(float(np.std(durs) / np.mean(durs)), 4)) < 1e-4
+    assert "monotonic_corrections" in cd
+    assert cd["mode"] in ("energy", "uniform", "exact_override")
+
+    # A1：边界产物必须是可审计的实测记录，不能再把名义值抄成 realized_*
+    boundaries = json.loads((work / "align_boundaries.json").read_text(encoding="utf-8"))
+    assert boundaries
+    for b in boundaries:
+        assert "onset_error_ms" in b and "realized_start" in b
+        assert "onset_measurable" in b
+        assert "error_ms" in b and abs(b["error_ms"] - abs(b["cut_shift_ms"])) < 1e-6
+        if b["onset_measurable"]:
+            assert b["realized_start"] is not None and b["onset_error_ms"] is not None
+        else:
+            # 不可测时如实标 None，不伪装成实测值
+            assert b["realized_start"] is None and b["onset_error_ms"] is None

@@ -159,25 +159,47 @@ def build_quality_report(cfg, work: Path) -> dict[str, Any]:
     """
     from .schema import read_json
 
+    # 时间轴来源与 backend 类型是两条独立信息：
+    # 填了 input.char_timestamps 时 P2 跳过对齐 adapter，字边界来自运行时标注，
+    # 此时即便 backends.align.backend=builtin，也不该把 align 判成「靠猜的阻塞项」。
+    timeline_exact = False
+    cs_path = Path(work) / "char_durations.json"
+    if cs_path.exists():
+        try:
+            cs = read_json(cs_path)
+            timeline_exact = (isinstance(cs, dict)
+                              and str(cs.get("mode", "") or "") == "exact_override"
+                              and bool(cfg.get("input.char_timestamps")))
+        except QupaiError:
+            timeline_exact = False
+
     stages: dict[str, Any] = {}
     weightless: list[str] = []
     for kind in ("separate", "align", "f0", "tts", "svc"):
         backend = str(cfg.get(f"backends.{kind}.backend", "") or "")
         is_builtin = backend == "builtin"
+        exact_align = kind == "align" and timeline_exact
         entry: dict[str, Any] = {
             "backend": backend or "(未配置)",
             "weightless": is_builtin,
+            "backend_weightless": is_builtin,
+            "timeline_source": ("input.char_timestamps (exact_override)" if exact_align
+                                else "auto_guess" if kind == "align" else "n/a"),
         }
         if is_builtin:
             entry.update(KNOWN_LIMITATIONS[kind])
             weightless.append(kind)
+        if exact_align:
+            entry["weightless"] = False
+            entry["note"] = ("字级时间轴来自运行时精确标注（input.char_timestamps），"
+                             "P2 已跳过对齐 adapter；即便 backend=builtin，它也不参与时间轴生成")
         elif backend:
             entry["note"] = "外部模型/命令，质量取决于接入实现；框架只校验契约，不臆造其 API"
         stages[kind] = entry
 
     checks: dict[str, Any] = {}
     for name in ("separation_quality.json", "tts_content_check.json",
-                 "svc_effect_check.json", "vocal_regions.json"):
+                 "svc_effect_check.json", "vocal_regions.json", "char_durations.json"):
         p = Path(work) / name
         if p.exists():
             try:
@@ -185,7 +207,9 @@ def build_quality_report(cfg, work: Path) -> dict[str, Any]:
             except QupaiError:
                 checks[name] = {"unreadable": True}
 
-    blocking = [k for k in weightless]
+    # blocking 按「时间轴是否靠猜」判定，而不是只看 backend 类型
+    blocking = [k for k in weightless if not (k == "align" and timeline_exact)]
+    weightless_timelines = ["align"] if ("align" in weightless and not timeline_exact) else []
     if checks.get("svc_effect_check.json", {}).get("passthrough"):
         blocking.append("svc_passthrough")
     if checks.get("tts_content_check.json", {}).get("ok") is False:
@@ -203,6 +227,8 @@ def build_quality_report(cfg, work: Path) -> dict[str, Any]:
         "verdict": verdict,
         "summary": summary,
         "weightless_backends": weightless,
+        "weightless_timelines": weightless_timelines,
+        "timeline_exact_override": timeline_exact,
         "blocking": list(dict.fromkeys(blocking)),
         "stages": stages,
         "checks": checks,
@@ -216,6 +242,9 @@ def format_quality_report(rep: dict[str, Any]) -> str:
     for kind, e in rep["stages"].items():
         tag = "无权重兜底" if e.get("weightless") else (e.get("backend") or "未配置")
         lines.append(f"  [{tag}] {kind}")
+        src = e.get("timeline_source")
+        if src and src != "n/a":
+            lines.append(f"      时间轴：{src}")
         if e.get("limitation"):
             lines.append(f"      已知失真：{e['limitation']}")
             lines.append(f"      建议：{e['fix']}")

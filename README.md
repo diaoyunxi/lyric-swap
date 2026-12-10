@@ -315,11 +315,14 @@ P3 遇到「字数不等 / 跨语言 / 整首全改」时，回退提示现在�
 | `slots.json` | 每字一条：时间、f0（10ms/帧）、vuv、能量、可疑标记 |
 | `review.json` | 需人工抽查的槽位：f0 八度可疑、边界落在静音、伸缩比超限、高音闭口音等 |
 | `slots_preview.wav` | 每字 f0 合成正弦叠加伴奏，用来听边界是否卡准 |
+| `char_durations.json` | **从最终 `slots.json` 生成**的字长统计（min/median/max/std/cv）、时间轴来源 `mode` 与 `monotonic_corrections` |
+| `vocal_regions.json` | 人声活跃段（绝对秒）、VAD 参数、`timeline_source` 与嵌套的字长统计 |
 | `slots_new.json` | 新词适配结果，时间/f0 与原槽位完全一致 |
 | `changed_lines.json` | 被改写的句 id 列表 |
 | `tts_dry.wav` / `tts_manifest.json` | 逐句 TTS 干声与字级时间戳 |
 | `aligned_dry.wav` / `aligned_manifest.json` | 切字、伸缩、DTW 锁时后的念白（不是唱） |
 | `aligned_dry.p5.wav` | P5 原始基线；TUI 每次编辑都从它重算，避免偏移叠加 |
+| `align_boundaries.json` | 每字边界审计：`cut_shift_ms`、`error_ms`（=切口偏移）、`realized_start/end`（**仅可测槽位**为波形实测）、`onset_error_ms`、`onset_measurable`。`aligned_manifest.json` 里附 `boundary_contract` |
 | `tui_offsets.json` | TUI 保存的每字读音偏移（毫秒），`--skip` 可复用 |
 | `work/tui/preview_char_*.wav` / `preview_line_*.wav` | TUI 试听片段（当前字 / 当前句） |
 | `vocals_new.wav` | P6 注入原曲 f0 后的新唱段（仅改词区间有内容） |
@@ -605,7 +608,7 @@ python -m pytest -q
 
 1. slots 时间合法且单调；
 2. 改词句槽位数等于新词音节数；
-3. aligned_dry 字边界误差 < 30ms；
+3. aligned_dry 字边界误差 < 30ms（对可测槽位做 P90 硬断言；不可测时写 review 告警，不静默通过）；
 4. f0 倍频跳变/空洞/VUV/八度打标/颤音合并；
 5. 未改句区间与 `vocals.wav` 逐样本一致；
 6. final.wav 等长、无削波、44.1k；
@@ -613,7 +616,13 @@ python -m pytest -q
 8. TUI：偏移钳制/复位、序列化校验、渲染确实移动音频、保存不叠加、未改句逐样本一致、无 TTY 报错；
 9. 歌词编辑旁路：跨语言/字数不等不被误拦、两种 mode、segments 合法与非法、缺伴奏可执行报错、
    上游没写出 `{dst}` 报错、削波/时长偏差拒绝、旁路不写 P2~P6 产物、`all` 不含旁路；
-10. 另有一条 P1→P7 的端到端冒烟测试（假后端，仅验证接线）。
+10. 另有一条 P1→P7 的端到端冒烟测试（假后端，仅验证接线）；
+11. A 组契约（`tests/test_group_a.py`）：起音实测能测出真实延迟、恒定音量标不可测、
+    P4 字级时间戳交叉校验、P90 超限确实非 0 退出、`--skip` 拒绝缺产物/模式变更/精确注入
+    状态变化/旧格式边界、`doctor` 在 `exact_override` 时把 `align` 移出 blocking；
+12. 单调修正：倒退保持时长、连续边界不撑开、越界重分配、活跃段断言；
+13. e2e 收尾断言 `char_durations.json` 与最终 `slots.json` 的条数/cv 一致，
+    `align_boundaries.json` 的 `realized_*` 不再是名义值副本。
 
 ## 本次加固（相对初版）
 
@@ -628,7 +637,7 @@ python -m pytest -q
 
 **运行期**
 - `slots_new.json` 只允许改 `char/pinyin`，九个保留字段（含 `idx/line/editable/f0_suspect`）逐条比对；`review.json` 有结构校验并按 `(idx,type)` 去重累积
-- P5 切口钳制 ±5ms，新增 `work/align_boundaries.json`（每字名义/实际边界、切口偏移、伸缩比、误差 ms）；切口误差 >30ms 直接报错。音频起音检测降级为 advisory review（无权重启发式，误差被搜索半径主导）
+- P5 切口钳制 ±5ms，`work/align_boundaries.json` 落盘每字切口偏移/伸缩比/实测起音；边界双契约见下「契约与自检加固」一节
 - P7 `boundary_shift_ms` 钳制回名义句区间，不再侵占未改句子；`ab_compare.wav` 切换处加 smoothstep 淡化
 - `--skip` 复用前按阶段校验 WAV 采样率/长度/削波与 JSON 数据契约，不通过就打日志并自动重跑该阶段
 - P2 重叠切片的 f0 改为逐帧平均 + 置信度取最大，不再后片覆盖前片
@@ -647,6 +656,53 @@ python -m pytest -q
 - 经验阈值改为可配：`params.p7.reverb_taps`（混响抽头）、`params.p4.speech_min_s` / `speech_confidence` / `speech_f0_hz` / `speech_max_stable_s`（参考音频「像说话」判定）
 - 新增 `test_no_phantom_config_keys`：扫描 KEYSPEC 与 `ctx.param/cfg.get`，任何「声明了没接线」的键都会让 CI 失败
 - 关于「写死的频率」：`44100` 采样率、`440.0` A4 基准、`builtin` 自相关 `fmin=55/fmax=1100` 是度量衡，写死合理；旋律 f0 来自运行时提取的 `slots.json`，`220Hz` 现只是 `speech_f0_hz` 的默认值，测试里的 `220+20*i` 是假数据
+
+## 契约与自检加固（A 组）
+
+这五项修的是「自检结果能不能信」，不涉及任何模型或歌曲特例，全部有零权重回归测试
+（`tests/test_group_a.py` + `tests/test_align.py` + e2e 断言）。
+
+**① P5 边界：不再拿名义值自证**
+旧实现把 `realized_start/end` 直接抄成 `expected_start/end`，`error_ms` 装的是切口偏移，
+真正的起音检测只是 advisory，所谓「<30ms 硬断言」从未生效。现在拆成两条独立指标：
+
+| 指标 | 来源 | 判定 |
+| --- | --- | --- |
+| `cut_shift_ms` / `error_ms` | P5 切口相对 P4 字级时间戳（代码 ±5ms 钳制） | **硬断言** ≤5ms |
+| `onset_error_ms` | 对成品 `aligned_dry.wav` 测能量起音跃变 | 可测槽位 ≥3 时对 **P90** 做 ≤30ms 硬断言 |
+
+另加**确定性交叉校验**：P4 交回的 `chars` 时间戳必须数量等于槽位、严格单调、每字非空，
+否则 P5 非 0 退出。起音跃变测不出来的槽位（恒定音量 / 连续有声 / 全静音）标
+`onset_measurable=false` 且 `realized_start=null`，**不把名义值伪装成实测值**；可测数不足
+时写 `boundary_unmeasurable` 到 `review.json` 并打 warning，明确说明 30ms 断言未生效。
+P90 而非最大值，避免单个噪声点把整句判死。`aligned_manifest.json` 附 `boundary_contract`。
+
+**② 单调修正不再连锁压缩**
+`enforce_monotonic` 旧逻辑把倒退的 `start` 推到 `prev_end+gap` 却保留 `end`，会把该字压成
+10ms 并连锁把末尾挤出歌曲。现在：倒退时**整体平移**（时长不变）→ 越过歌曲总长时按原时长
+比例重分配 → 给了活跃段时断言每个字完整落在某个段内。修正明细写入
+`char_durations.json` 的 `monotonic_corrections`。精确注入的标注是权威数据，不受 VAD 反向约束。
+
+**③ 字长统计取自最终 `slots.json`**
+旧实现在精对齐 / 第二次单调修正**之前**算统计，注入 `input.char_timestamps` 或切片对齐回退时
+统计会与产物不符。现在从最终 slots 生成并加一致性断言（条数 + 逐条时间）。
+
+**④ `--skip` 覆盖新增产物与配置来源**
+`char_durations.json` / `vocal_regions.json` 纳入 P2 必需产物，缺任一都拒绝复用并触发重跑
+（阶段自身只看 `slots.json`，缺了不会自动补）。还会校验：
+- `char_durations.mode` 与当前 `params.p2.char_duration_mode` / `input.char_timestamps` 状态一致
+- `char_durations.count` 与 `slots.json` 条数一致
+- `vocal_regions.source`（override / auto_vad）与 `input.vocal_regions` 一致
+- `align_boundaries.json` 不是缺 `onset_error_ms` 的旧格式
+
+改了字长模式、新填精确时间戳、换活跃段来源，旧时间轴都不会被静默复用。
+
+**⑤ `doctor` 拆开 backend 类型与时间轴来源**
+旧逻辑只要 `backends.align.backend=builtin` 就把 `align` 列为 blocking。填了
+`input.char_timestamps` 且 P2 实际跳过对齐 adapter 时，字边界来自运行时标注而不是猜测，
+`align` 应从 blocking 移除。报告新增 `timeline_source` / `backend_weightless` /
+`weightless_timelines` / `timeline_exact_override` 四个字段；`weightless_backends` 仍如实记录
+backend 类型。文本报告会打印「时间轴：input.char_timestamps (exact_override)」。
 
 ## 通用质量保障（不针对任何具体歌曲）
 

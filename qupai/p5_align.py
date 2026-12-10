@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 
 from .runtime import Context
-from .utils.align import boundary_error_ms, dtw_lock_line
+from .utils.align import (dtw_lock_line, measure_onset_offsets,
+                          validate_tts_char_timestamps)
 from .utils.audio import (find_low_energy_point, load_audio, pad_or_trim,
                           save_audio, time_stretch)
 from .utils.log import QupaiError, stage_timer
@@ -18,6 +19,10 @@ from .utils.schema import append_review, group_by_line, read_json, write_json
 STAGE = "p5"
 CUT_MAX_SHIFT_MS = 5.0
 BOUNDARY_LIMIT_MS = 30.0
+# 实测起音的搜索半径必须 > 30ms 阈值，否则误差被半径钳制、断言恒真
+ONSET_SEARCH_MS = 45.0
+# 可测槽位少于这个数就不做 P90 硬断言，改为明确告警（不静默当成通过）
+ONSET_MIN_MEASURABLE = 3
 
 
 def process_line(tts_audio: np.ndarray, char_ts: list[dict], line_slots: list[dict],
@@ -121,6 +126,8 @@ def run(ctx: Context) -> dict:
             entry = manifest["lines"][key]
             tts = load_audio(entry["wav"], sr=sr, mono=True)
             line_slots = grouped[lid]
+            # 确定性交叉校验：P4 交回的实测字级时间戳必须能一一对应槽位
+            validate_tts_char_timestamps(entry.get("chars", []), len(line_slots), lid)
             buf, ratios = process_line(
                 tts, entry["chars"], line_slots, sr,
                 crossfade_ms=float(ctx.param("p5.crossfade_ms", 7.0)),
@@ -144,17 +151,86 @@ def run(ctx: Context) -> dict:
                         "suggestion": "改词让字数/时长更匹配，或让 P4 按目标时长重合成",
                     }])
 
-        # 硬契约：切口落点偏移必须 < 30ms（切口已被 ±5ms 钳制，这里做最终兜底）
+        # ---- 边界硬契约：两条独立指标，不再拿名义值自证 ----
+        # cut_shift_ms   : P5 切口偏离 P4 字级时间戳的量，代码已 ±5ms 钳制（确定性）
+        # onset_error_ms : 对成品 aligned_dry.wav 实测起音与槽位名义边界之差
         max_cut = max((abs(float(b["cut_shift_ms"])) for b in boundaries), default=0.0)
-        for b in boundaries:
-            b["realized_start"] = b["expected_start"]
-            b["realized_end"] = b["expected_end"]
-            b["error_ms"] = round(abs(float(b["cut_shift_ms"])), 3)
-        if max_cut > BOUNDARY_LIMIT_MS:
+        if max_cut > CUT_MAX_SHIFT_MS + 1e-3:
             raise QupaiError(
-                f"aligned_dry 字级边界误差 {max_cut:.1f}ms 超过 {BOUNDARY_LIMIT_MS:.0f}ms",
-                hint="检查 P4 字级时间戳与 P5 切口搜索窗口；不要静默放行，必要时重跑 P4",
+                f"P5 切口偏移 {max_cut:.1f}ms 超过 ±{CUT_MAX_SHIFT_MS:.0f}ms 硬限制",
+                hint="检查 P4 字级时间戳与 p5.cut_search_ms；不要静默放行，必要时重跑 P4",
             )
+
+        # 成品波形实测：只对「起音跃变可测」的槽位判定，不可测的如实标注，
+        # 不把名义值抄成 realized_*，也不静默当作通过。
+        changed_slots = [s for s in slots_new if s["line"] in changed]
+        measured = measure_onset_offsets(aligned, changed_slots, sr,
+                                         search_ms=ONSET_SEARCH_MS)
+        by_idx = {int(b["idx"]): b for b in boundaries}
+        measurable_errs: list[float] = []
+        for m in measured:
+            b = by_idx.get(int(m["idx"]))
+            if b is None:
+                continue
+            dur = float(b["expected_end"]) - float(b["expected_start"])
+            b["onset_measurable"] = bool(m["onset_measurable"])
+            # error_ms 保留为切口偏移（TUI / 下游既有契约），不冒充实测边界误差
+            b["error_ms"] = round(abs(float(b["cut_shift_ms"])), 3)
+            if m["onset_measurable"]:
+                b["realized_start"] = m["realized_start"]
+                b["realized_end"] = round(m["realized_start"] + dur, 6)
+                b["onset_error_ms"] = m["onset_error_ms"]
+                measurable_errs.append(float(m["onset_error_ms"]))
+            else:
+                b["realized_start"] = None
+                b["realized_end"] = None
+                b["onset_error_ms"] = None
+
+        ratio = len(measurable_errs) / max(1, len(measured))
+        info["onset_measurable_ratio"] = round(ratio, 3)
+        if len(measurable_errs) >= ONSET_MIN_MEASURABLE:
+            # 噪声单点会把最大值顶到搜索半径：用 P90 做硬断言，最大值只写 review 抽查
+            p90 = float(np.percentile(measurable_errs, 90))
+            info["onset_p90_ms"] = round(p90, 3)
+            info["max_onset_error_ms"] = round(max(measurable_errs), 3)
+            if p90 > BOUNDARY_LIMIT_MS:
+                raise QupaiError(
+                    f"aligned_dry 字级边界实测误差 P90={p90:.1f}ms 超过 {BOUNDARY_LIMIT_MS:.0f}ms",
+                    hint="检查 P4 字级时间戳与 P5 切口；逐字明细见 work/align_boundaries.json；"
+                         "必要时重跑 P4，或用 input.char_timestamps 注入精确时间轴",
+                )
+            worst = max(measurable_errs)
+            if worst > BOUNDARY_LIMIT_MS:
+                append_review(work, [{
+                    "type": "boundary_offset", "line": None, "idx": None,
+                    "message": f"单字最大起音偏差 {worst:.1f}ms（P90={p90:.1f}ms 已通过硬断言）",
+                    "suggestion": "逐字明细见 align_boundaries.json 的 onset_error_ms；必要时人工修 slots_new.json",
+                }])
+        else:
+            # 不伪装成功：明确写 review + 日志，说明实测边界断言未生效
+            info["onset_p90_ms"] = None
+            info["onset_measured"] = False
+            append_review(work, [{
+                "type": "boundary_unmeasurable", "line": None, "idx": None,
+                "message": (f"仅 {len(measurable_errs)}/{len(measured)} 字可从波形测出起音跃变，"
+                            f"未执行 {BOUNDARY_LIMIT_MS:.0f}ms 实测边界断言"),
+                "suggestion": "此时边界契约仅由「切口偏移 ≤5ms + P4 字级时间戳交叉校验」保证；"
+                              "用真实 TTS（有明显辅音/元音交替）重跑 P4，或人工试听 slots_preview.wav",
+            }])
+            ctx.logger.warning(
+                "P5 起音实测不可测（%d/%d 字）：30ms 边界断言未生效，已写入 review.json 而非静默通过",
+                len(measurable_errs), len(measured))
+        info["max_cut_shift_ms"] = round(max_cut, 3)
+        info["boundary_contract"] = {
+            "cut_shift_max_ms": CUT_MAX_SHIFT_MS,
+            "onset_p90_limit_ms": BOUNDARY_LIMIT_MS,
+            "onset_search_ms": ONSET_SEARCH_MS,
+            "min_measurable_chars": ONSET_MIN_MEASURABLE,
+            "aggregation": "p90",
+            "onset_measured": bool(info.get("onset_measured", True)),
+            "note": "realized_* 仅对可测槽位来自成品波形；error_ms 是切口偏移，"
+                    "不是实测边界误差。不可测时明确告警，不伪装通过。",
+        }
         write_json(boundaries_p, boundaries)
         save_audio(out_p, aligned, sr)
         # 原始基线：TUI 每次编辑都从它重算，避免多次保存把偏移层层叠加。
@@ -163,19 +239,7 @@ def run(ctx: Context) -> dict:
             "lines": {str(k): v for k, v in manifest.get("lines", {}).items() if k in {str(x) for x in changed}},
             "slot_boundaries": {str(s["idx"]): [s["start"], s["end"]] for s in slots_new},
             "boundaries_file": str(boundaries_p),
+            "boundary_contract": info["boundary_contract"],
         })
-
-        # 音频起音检测是「无权重启发式」，结果作为 advisory 写 review，不冒充硬校验
-        errs = boundary_error_ms(aligned, [s for s in slots_new if s["line"] in changed], sr,
-                                 search_ms=15.0)
-        if errs:
-            info["max_boundary_error_ms"] = round(max(errs), 1)
-            if max(errs) > BOUNDARY_LIMIT_MS:
-                append_review(work, [{
-                    "type": "boundary_offset", "line": None, "idx": None,
-                    "message": f"aligned_dry 音频起音检测偏差 {max(errs):.1f}ms（启发式，仅供抽查）",
-                    "suggestion": "以 align_boundaries.json 的名义边界为准；必要时人工修 slots_new.json 或调整 p5.cut_search_ms",
-                }])
-        info["max_cut_shift_ms"] = round(max_cut, 3)
     return {"aligned_dry": str(out_p), "manifest": str(align_manifest_p),
             "boundaries": str(boundaries_p), **info}
