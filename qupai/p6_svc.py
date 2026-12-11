@@ -12,7 +12,8 @@ from .utils import f0 as f0lib
 from .utils.audio import (find_low_energy_point, load_audio, pad_or_trim,
                           rms, save_audio)
 from .utils.log import QupaiError, stage_timer
-from .utils.schema import group_by_line, read_json
+from .utils.schema import (append_review, group_by_line, read_json,
+                           require_changed_lines)
 
 STAGE = "p6"
 
@@ -79,6 +80,7 @@ def run(ctx: Context) -> dict:
         slots_new = read_json(work / "slots_new.json")
         changed = [int(x) for x in read_json(work / "changed_lines.json")]
         grouped = group_by_line(slots_new)
+        require_changed_lines(grouped, changed, "P6")
         aligned = load_audio(work / "aligned_dry.wav", sr=sr, mono=True)
         vocals = load_audio(work / "vocals.wav", sr=sr, mono=True)
         total_frames = max(1, int(round(len(aligned) / sr / hop_s)))
@@ -90,15 +92,41 @@ def run(ctx: Context) -> dict:
         mix_ratio = float(np.clip(float(ctx.param("p6.mix_ratio", 0.0)), 0.0, 1.0))
         vocals_new = np.zeros(len(vocals), dtype=np.float32)
         processed = 0
+        skipped_silent = 0
+        f0_expected_frames = 0
+        f0_from_curve_frames = 0
+        f0_padded_frames = 0
 
         for rs, re in spans:
             for cs, ce in _split_span(aligned, sr, rs, re, max_s):
                 s0, s1 = int(round(cs * sr)), int(round(ce * sr))
                 seg = aligned[s0:s1]
+                # 外部 f0 曲线必须与分片音频逐帧对齐。旧实现直接 slice，
+                # 曲末越界时被 numpy 静默截断（SVC 收到比音频短的曲线），
+                # 切片为空时甚至 continue 丢掉整个改词分片而 processed 仍可能 >0。
+                expect = max(1, int(round((ce - cs) / hop_s)))
+                a = int(round(cs / hop_s))
+                if a >= total_frames:
+                    raise QupaiError(
+                        f"SVC 分片 [{cs:.3f}, {ce:.3f}]s 的 f0 起点超出整曲帧数 "
+                        f"{total_frames}（hop={hop_s}s）",
+                        hint="检查 slots_new.json 的 end 是否超出音频长度；必要时重跑 P2/P3",
+                    )
+                raw = curve[a:a + expect]
+                missing = expect - len(raw)
+                f0_expected_frames += expect
+                f0_from_curve_frames += len(raw)
+                f0_padded_frames += max(0, missing)
+                f0_vals = pad_or_trim(raw, expect) if missing else raw
+                if missing:
+                    ctx.logger.warning(
+                        "SVC 分片 %.2f~%.2fs 的 f0 曲线缺 %d 帧，按 0 补齐（不静默截断）",
+                        cs, ce, missing)
                 if len(seg) == 0 or rms(seg) < 1e-5:
-                    continue
-                f0_vals = curve[int(round(cs / hop_s)):int(round(ce / hop_s))]
-                if f0_vals.size == 0:
+                    # 空/近静音分片没有可转换的音频：明确计数 + 写 review，
+                    # 不再像旧实现那样一个 continue 就无声无息丢掉改词片段。
+                    skipped_silent += 1
+                    ctx.logger.warning("SVC 分片 %.2f~%.2fs 为空/近静音，跳过（已计入审计）", cs, ce)
                     continue
                 adapter.set_f0_curve(f0_vals, hop_s)
                 dst = work / "svc" / f"chunk_{processed:03d}.wav"
@@ -117,8 +145,8 @@ def run(ctx: Context) -> dict:
                 params = {
                     "auto_f0": False, "key_shift": 0, "feature_retrieval_mix": mix_ratio,
                 }
-                if isinstance(adapter, CommandAdapter):
-                    params["expected_outputs"] = ["dst"]
+                # dst 必须落盘：command / python 一视同仁（后面还有一次 exists 兜底）
+                params["expected_outputs"] = ["dst"]
                 ctx.logger.info("SVC 分片 %d：%.2fs ~ %.2fs（mix=%.2f）", processed, cs, ce, mix_ratio)
                 result = adapter.run(inputs, params)
                 src_out = dst if dst.exists() else result.get("dst")
@@ -144,6 +172,31 @@ def run(ctx: Context) -> dict:
 
         if processed == 0:
             raise QupaiError("没有可推理的改词片段", hint="检查 changed_lines.json 与 aligned_dry.wav 是否为空")
+
+        # f0 曲线契约与「跳过分片」都写进 state.json / review.json：
+        # supports_external_f0 只证明曲线送到了，不证明长度对得上、分片没被丢。
+        info["f0_curve_contract"] = {
+            "hop_s": hop_s,
+            "total_frames": total_frames,
+            "expected_frames": f0_expected_frames,
+            "from_curve_frames": f0_from_curve_frames,
+            "padded_frames": f0_padded_frames,
+            "skipped_silent_chunks": skipped_silent,
+            "note": "曲线按分片逐帧对齐；缺帧补 0 并告警，不再静默截断或 continue 丢弃整个分片",
+        }
+        if f0_padded_frames:
+            append_review(work, [{
+                "type": "f0_curve_padded", "line": None, "idx": None,
+                "message": f"P6 外部 f0 曲线有 {f0_padded_frames}/{f0_expected_frames} 帧缺失，已补 0",
+                "suggestion": "检查 slots_new.json 的字尾时间是否超出音频总长；必要时重跑 P2/P3。"
+                              "明细见 state.json 的 f0_curve_contract",
+            }])
+        if skipped_silent:
+            append_review(work, [{
+                "type": "svc_silent_chunk", "line": None, "idx": None,
+                "message": f"P6 跳过 {skipped_silent} 个空/近静音分片（未送入 SVC）",
+                "suggestion": "检查 aligned_dry.wav 改词区间是否真的有声音；必要时重跑 P4/P5",
+            }])
 
         # 声学变化体检：supports_external_f0 只证明「f0 曲线送到了」，
         # 不证明后端真的做了音色/歌唱转换。若输出与输入逐样本相同，如实写盘告警，

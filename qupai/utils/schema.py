@@ -255,6 +255,23 @@ def group_by_line(slots: list[dict]) -> dict[int, list[dict]]:
     return dict(sorted(out.items()))
 
 
+def require_changed_lines(grouped: dict[int, list[dict]], changed: list[int],
+                          stage: str) -> None:
+    """校验 changed_lines.json 的句 id 在槽位表里存在且非空。
+
+    P4/P5/P6 旧实现直接写 grouped[lid]，句 id 越界时抛的是裸 KeyError，
+    用户只看到 traceback，不知道是 changed_lines.json 坏了还是该重跑 P3。
+    """
+    bad = sorted({int(lid) for lid in changed
+                  if int(lid) not in grouped or not grouped[int(lid)]})
+    if bad:
+        raise QupaiError(
+            f"{stage}：changed_lines.json 引用了不存在或为空的句 id {bad}",
+            hint=f"重跑 `qupai --config <cfg> p3` 生成 changed_lines.json；"
+                 f"当前 slots_new.json 的句 id：{sorted(grouped)}",
+        )
+
+
 def line_intervals(slots: list[dict], lines: Any = None) -> dict[int, tuple[float, float]]:
     """按句 id 给出名义绝对秒区间，用于 P7 局部替换的边界钳制。"""
     wanted = set(int(x) for x in lines) if lines is not None else None

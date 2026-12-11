@@ -311,7 +311,9 @@ P3 遇到「字数不等 / 跨语言 / 整首全改」时，回退提示现在�
 
 也支持每行一句（自动从 1 编号）。句 id 必须唯一且与原曲一致。新歌词只需列出要改的句子；
 未列出的句子保持原唱。多音字可在字后内联拼音：`2|重(zhong4)要`，也可用
-`params.p3.pinyin_overrides` 全局覆盖。
+`params.p3.pinyin_overrides` 全局覆盖。**只改读音也算改词**：该句会进
+`changed_lines.json` 并重合成；同字且未显式给拼音时，自动拼音不会覆盖
+`slots.json` 里人工修过的 pinyin。
 
 ## 产物说明（默认在 `work/`）
 
@@ -335,7 +337,7 @@ P3 遇到「字数不等 / 跨语言 / 整首全改」时，回退提示现在�
 | `vocals_new.wav` | P6 注入原曲 f0 后的新唱段（仅改词区间有内容） |
 | `final.wav` | 最终 44.1k 立体声成品 |
 | `ab_compare.wav` | 改词区间内原唱 ↔ 新唱交替，便于验收 |
-| `state.json` | 阶段状态、耗时、失败信息（断点续跑依据） |
+| `state.json` | 阶段状态、耗时、失败信息（断点续跑依据）；P6 另记 `f0_curve_contract`（逐帧期望/实得/补零帧数、跳过的静音分片） |
 | `lyric_edit_raw.wav` / `lyric_edit_manifest.json` | 歌词编辑旁路：模型原始输出与运行元数据 |
 | `lyric_edit_segments.json` | 旁路模型可选写出的句级区间（绝对秒） |
 
@@ -450,7 +452,10 @@ def run(inputs: dict, params: dict) -> dict
 ```
 
 `inputs` 同时包含源路径和目标路径，`params` 包含阶段参数与 `expected_outputs`。
-命令行后端执行完成后，程序会检查 `expected_outputs` 里的文件是否真的生成；没有生成即报错。
+**凡是必须落盘的输出**（分离双轨、去混响、TTS 逐句 WAV、SVC 分片、外部混响、旁路输出），
+command / python 后端都会在 `run()` 末尾检查 `expected_outputs` 里的文件是否真的生成，
+没有生成即报错，不静默当成功。唯一例外是 align / f0 的 python 后端——它们允许直接
+返回 `{"chars": ...}` / `{"f0_hz": ...}` 而不写文件，这两类不传该键。
 
 **CommandAdapter** 用 `shlex.split` 解析模板，再用 `{name}` 占位替换成单个 argv 元素
 （不做 shell 二次解释）。执行失败会原样打印上游 stdout/stderr，并提示检查 backend 命令。
@@ -507,7 +512,9 @@ Python 后端可直接返回 `{"chars": [...]}`。时间相对传入音频，程
 llama.cpp 通过 `libmtmd` 支持音频生成，`llama-tts` 能把文本直接写成 WAV，主线已支持
 Qwen3-TTS-12Hz-Base 一类的模型（含参考音色克隆）；`llama-server` 另有 `/tts` 与
 OpenAI 兼容的 `/v1/audio/speech`。**所以 TTS 这一格完全可以填 llama.cpp**——框架不挑
-实现，只检查 `out_wav` 是否真落盘、能否重采样到 44.1 kHz、时长偏差与字级时间戳。
+实现，只检查 `out_wav` 是否真落盘、能否重采样到 44.1 kHz、时长偏差，以及字级时间戳
+数量相等 / 逐字有合法且单调的 `start`/`end`（不合法会明确告警并回退重新对齐，
+不会把脏数据写进 `tts_manifest.json`）。
 
 几个容易误会的点：
 
@@ -647,7 +654,11 @@ python -m pytest -q
 14. B 组（`tests/test_group_b.py`）：字长参数在 builtin 对齐回退里确实透传（mock 捕获
     kwargs + 端到端两种模式不同）、`--set` 写在 stage 之后/两处合并/靠后优先、
     `validate`/`doctor`/`all --tui` 的子命令参数、精确注入与 builtin 都不构建 align adapter、
-    两个注入键一致/矛盾/自动 VAD 三种场景、README 与示例配置不漏键。
+    两个注入键一致/矛盾/自动 VAD 三种场景、README 与示例配置不漏键；
+15. C 组（`tests/test_group_c.py`）：python 后端没写产物在 adapter 层被拦、
+    五个阶段不再把 `expected_outputs` 只给 command、P7 与旁路外部混响静默失败→报错、
+    正常 reverb 后端不被误伤、脏字级时间戳被P4拒收并回退、`changed_lines` 越界是可读错误、
+    只改拼音算改词且人工 pinyin 保住、f0 曲线缺帧补齐/越界报错/静音分片计数。
 
 ## 本次加固（相对初版）
 
@@ -771,6 +782,54 @@ A 组修的是「自检结果能不能信」，B 组修的是「配置项说了�
 `input.vocal_regions` / `input.char_timestamps` 与 12 个 `params.*` 运行期键
 （字长 4 + VAD 3 + `f0.octave_suppress` + P4 体检 2 + P6 体检 2）全部进
 README 表格与 `config.example.yaml`；加文档同步测试，键名漏写会让 CI 红。
+
+## 上游产物契约加固（C 组）
+
+A 组修「自检能不能信」，B 组修「配置说了算不算」，C 组修
+**「上游交回脏数据 / 没写产物时，框架会不会静默放行」**。
+五项都是运行时契约，零权重回归测试在 `tests/test_group_c.py`。
+
+**① `expected_outputs` 不再只给命令行后端**
+P1（分离/去混响）、P4（逐句 TTS）、P6（SVC 分片）、P7 与旁路的外部混响，
+原先都写成 `{"expected_outputs": [...]} if isinstance(adapter, CommandAdapter) else {}`；
+python 后端从不校验，靠各阶段散落的 `.exists()` 兜底。现在与 `lyric-edit` 旁路看齐，
+**必须落盘的输出对 command / python 一视同仁**地在 `BaseAdapter._check_outputs` 里检查。
+唯一例外是 align / f0 的 python 后端（允许内联返回数组而不写 JSON/NPZ），这两处保留
+条件式并写明原因。旁路 `lyric_edit.py` 本来就是统一写法，正好作为对照。
+
+**② 外部混响不再「文件不存在就静默跳过」**
+P7 与歌词编辑旁路都有一句 `if tmp_out.exists(): 加载`，上游返回成功却没写出 `{dst}`
+时，配置里配了 reverb、产物里却没有任何混响，日志照样标完成。现在 adapter 层先拦
+一次（见 ①），阶段层再兜底一次，抛 `QupaiError` 并给出「检查 `{dst}` 占位 /
+或删除 `backends.reverb` 改用内置混响」的下一步。正常写出 dst 的后端不受影响
+（真歌上用假 reverb 后端验证过：不写 → exit=3，写 → exit=0）。
+
+**③ 字级时间戳结构契约前置到 P4，句 id 越界不再抛裸 `KeyError`**
+P4 旧实现直接 `float(c["end"])` / `c["char"]`：上游交回缺字段、倒退、区间非法的时间戳，
+要么抛裸 `KeyError`，要么一路写进 `tts_manifest.json`，到 P5 才以难懂的方式失败。
+现在在写盘前复用 A 组的 `validate_tts_char_timestamps`（数量/单调/区间合法），
+不合法就记 `tts_char_ts_rejected` 到 `review.json` 并回退重新对齐，回退结果再硬校验一次；
+错误信息带 `source`（`TTS adapter` / `对齐 adapter 回退` / `P4 tts_manifest.json`）。
+另加 `require_changed_lines()`：P4/P5/P6 统一校验 `changed_lines.json` 的句 id 在
+`slots_new.json` 中存在且非空，越界时给「重跑 p3」的可操作提示，不再是 traceback。
+
+**④ 只改拼音也是改词；自动拼音不覆盖人工标注**
+`apply_new_lyrics` 旧判定只比 `orig_chars == new_chars`：在 `new_lyrics` 里写
+`16|问(xin1)世间…` 这种**只改读音**的新词，句子不进 `changed_lines.json`，
+下游完全不重合成，用户的新读音静默失效；同时同字位置的 pinyin 会被自动拼音覆盖掉
+人工标注。现在 `tokenize` 标记 `pinyin_explicit`（内联拼音 / `pinyin_overrides` 命中），
+判定改为比较 `(char, pinyin)` 二元组，只有显式拼音或换字才更新 pinyin。
+顺带删掉一行 `slot["f0_suspect"] = bool(slot.get("f0_suspect", False))` 自赋值死代码。
+
+**⑤ 外部 f0 曲线与分片逐帧对齐**
+P6 旧实现 `curve[a:b]` 在曲末被 numpy 静默截断（SVC 收到比音频短的曲线），
+切片为空时甚至 `continue` 丢掉整个改词分片而 `processed` 仍可能 >0。
+现在按分片时长算 `expect` 帧、缺帧补 0 并写 `f0_curve_padded` 到 review；
+分片起点超出整曲帧数直接报配置错误（不再被「静音跳过」掩盖）；
+空/近静音分片仍跳过但计数并写 `svc_silent_chunk`。全部明细落在
+`state.json` 的 `f0_curve_contract`：`expected_frames / from_curve_frames /
+padded_frames / skipped_silent_chunks`。`supports_external_f0` 只证明曲线送到了，
+这一条补上「长度对得上、分片没被丢」。
 
 ## 通用质量保障（不针对任何具体歌曲）
 

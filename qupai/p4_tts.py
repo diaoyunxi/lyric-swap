@@ -11,13 +11,14 @@ from pathlib import Path
 import numpy as np
 
 from .adapters.builtin import BuiltinF0Adapter
-from .adapters.command import CommandAdapter
 from .adapters.registry import build_adapter
 from .p2_slots import _align_chunk
 from .runtime import Context
+from .utils.align import validate_tts_char_timestamps
 from .utils.audio import fade, load_audio, pad_or_trim, peak, resample, save_audio
 from .utils.log import QupaiError, stage_timer
-from .utils.schema import group_by_line, read_json, write_json
+from .utils.schema import (append_review, group_by_line, read_json,
+                           require_changed_lines, write_json)
 
 STAGE = "p4"
 
@@ -85,6 +86,7 @@ def run(ctx: Context) -> dict:
         slots_new = read_json(work / "slots_new.json")
         changed = [int(x) for x in read_json(work / "changed_lines.json")]
         grouped = group_by_line(slots_new)
+        require_changed_lines(grouped, changed, "P4")
         ref = ctx.cfg.get("input.reference_voice")
         speech_like, why = voice_looks_like_speech(
             ref, sr,
@@ -135,7 +137,8 @@ def run(ctx: Context) -> dict:
                     "char_durations_s": json.dumps(char_durations),
                     "char_durations_json": str(durations_json),
                 }
-                params = {"expected_outputs": ["out_wav"]} if isinstance(tts, CommandAdapter) else {}
+                # 逐句干声必须落盘；python 后端同样要接受产物契约检查
+                params = {"expected_outputs": ["out_wav"]}
                 ctx.logger.info("TTS 第 %d 句（第 %d 次）：%s", lid, attempt, text)
                 result = tts.run(inputs, params)
                 if not out_wav.exists():
@@ -153,27 +156,43 @@ def run(ctx: Context) -> dict:
                     )
 
             chars = _read_chars(result, char_json)
-            # 契约：字级时间戳必须覆盖本句 WAV 的实际时长。演示/自建 TTS 常把
-            # 干声按 duration_hint_s 伸缩，却仍交回原始步长的 chars，P5 会据此
-            # 算出离谱伸缩比。不一致就丢弃并回退到对齐 adapter 重新对一次。
-            if chars is not None and audio is not None:
-                span = (max(float(c["end"]) for c in chars)
-                        - min(float(c["start"]) for c in chars))
-                dur = len(audio) / sr
-                if span <= 0 or abs(span - dur) / max(dur, 1e-6) > 0.15:
-                    ctx.logger.warning(
-                        "第 %d 句字级时间戳跨度 %.3fs 与干声时长 %.3fs 不一致，回退重新对齐",
-                        lid, span, dur)
+            # 契约前置：上游交回的 chars 必须数量相等、逐字有合法且单调的
+            # start/end。旧实现直接 float(c["end"]) / c["char"]，脏数据要么抛裸
+            # KeyError，要么一路写进 tts_manifest.json，到 P5 才以难懂的方式失败。
+            # 不合法就明确记录并回退重新对齐，不把脏数据当产物写盘。
+            if chars is not None:
+                try:
+                    validate_tts_char_timestamps(chars, len(line_slots), lid,
+                                                 source="TTS adapter")
+                except QupaiError as exc:
+                    ctx.logger.warning("第 %d 句 TTS 字级时间戳不合法，回退重新对齐：%s", lid, exc)
+                    append_review(work, [{
+                        "type": "tts_char_ts_rejected", "line": lid, "idx": None,
+                        "message": f"TTS 返回的字级时间戳不合法，已回退重新对齐：{exc}",
+                        "suggestion": "检查 TTS adapter 是否按逐字返回 {char,start,end}；"
+                                      "或换能给出字级时间戳的对齐后端",
+                    }])
                     chars = None
+                else:
+                    # 时间戳跨度必须覆盖本句 WAV 实际时长：演示 TTS 常按
+                    # duration_hint_s 伸缩干声却仍交回原始步长，P5 伸缩比会爆表。
+                    span = (max(float(c["end"]) for c in chars)
+                            - min(float(c["start"]) for c in chars))
+                    dur = len(audio) / sr
+                    if span <= 0 or abs(span - dur) / max(dur, 1e-6) > 0.15:
+                        ctx.logger.warning(
+                            "第 %d 句字级时间戳跨度 %.3fs 与干声时长 %.3fs 不一致，回退重新对齐",
+                            lid, span, dur)
+                        chars = None
             if chars is None:
                 if align is None:
                     align = build_adapter(ctx.cfg, "align", work)
-                chars = _align_chunk(align, out_wav, [s["char"] for s in line_slots], sr, work, f"tts_{lid}")
-            if len(chars) != len(line_slots):
-                raise QupaiError(
-                    f"第 {lid} 句 TTS 字级时间戳数量 {len(chars)} 与槽位 {len(line_slots)} 不一致",
-                    hint="让 TTS adapter 返回 chars，或确保对齐 adapter 能处理该句",
-                )
+                chars = _align_chunk(align, out_wav, [s["char"] for s in line_slots], sr,
+                                     work, f"tts_{lid}")
+                # 回退结果同样要过契约；这次不合法就直接失败，错误指向对齐后端，
+                # 而不是让 P5 在切字时才发现。
+                validate_tts_char_timestamps(chars, len(line_slots), lid,
+                                             source="对齐 adapter 回退")
 
             line_start = float(line_slots[0]["start"])
             s0 = int(round(line_start * sr))
@@ -184,7 +203,7 @@ def run(ctx: Context) -> dict:
                 "text": text,
                 "wav": str(out_wav),
                 "line_start": round(line_start, 4),
-                "chars": [{"char": c["char"], "start": round(float(c["start"]), 4),
+                "chars": [{"char": str(c.get("char", "")), "start": round(float(c["start"]), 4),
                            "end": round(float(c["end"]), 4)} for c in chars],
             }
             write_json(char_json, {"chars": chars})

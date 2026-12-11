@@ -527,17 +527,19 @@ def measure_onset_offsets(audio: np.ndarray, slots: list[dict], sr: int,
     return out
 
 
-def validate_tts_char_timestamps(chars: list[dict], n_slots: int, line_id: int) -> None:
-    """交叉校验：P4 返回的字级时间戳必须能一一对应到槽位。
+def validate_tts_char_timestamps(chars: list[dict], n_slots: int, line_id: int,
+                                 source: str = "TTS adapter") -> None:
+    """交叉校验：字级时间戳必须能一一对应到槽位。
 
     这是确定性的契约校验（不依赖听感启发式）：数量相等、严格单调、
-    每字非空、整句首尾覆盖。用它替代「把名义边界抄一遍当实测」。
+    每字非空、整句首尾覆盖。P4 在写 manifest 前用它拦住上游脏数据，
+    P5 在切字前再校验一次；source 标出这堆时间戳来自 TTS 还是对齐回退。
     """
     if not isinstance(chars, list) or len(chars) != n_slots:
         raise QupaiError(
-            f"第 {line_id} 句 P4 字级时间戳 {len(chars) if isinstance(chars, list) else '非数组'} 条，"
-            f"槽位 {n_slots} 个",
-            hint="检查 TTS adapter 是否按输入文本逐字返回 {char,start,end}；必要时重跑 P4",
+            f"第 {line_id} 句 {source} 字级时间戳 "
+            f"{len(chars) if isinstance(chars, list) else '非数组'} 条，槽位 {n_slots} 个",
+            hint=f"检查 {source} 是否按输入文本逐字返回 {{char,start,end}}；必要时重跑 P4",
         )
     prev = -1.0
     for i, c in enumerate(chars):
@@ -545,17 +547,17 @@ def validate_tts_char_timestamps(chars: list[dict], n_slots: int, line_id: int) 
             a, b = float(c["start"]), float(c["end"])
         except (KeyError, TypeError, ValueError) as exc:
             raise QupaiError(
-                f"第 {line_id} 句字级时间戳[{i}] 缺 start/end 或非数值",
-                hint="应为绝对秒数值（相对该句 TTS 音频）",
+                f"第 {line_id} 句 {source} 字级时间戳[{i}] 缺 start/end 或非数值",
+                hint=f"应由 {source} 提供绝对秒数值（相对该句 TTS 音频）",
             ) from exc
         if not (0.0 <= a < b):
             raise QupaiError(
-                f"第 {line_id} 句字级时间戳[{i}] = [{a}, {b}] 非法",
+                f"第 {line_id} 句 {source} 字级时间戳[{i}] = [{a}, {b}] 非法",
                 hint="每字必须 start < end 且 >= 0；单位绝对秒",
             )
         if a < prev - 1e-9:
             raise QupaiError(
-                f"第 {line_id} 句字级时间戳[{i}] 与前一字倒退/重叠",
+                f"第 {line_id} 句 {source} 字级时间戳[{i}] 与前一字倒退/重叠",
                 hint="字级时间戳必须按时间单调递增，一字一槽",
             )
         prev = b

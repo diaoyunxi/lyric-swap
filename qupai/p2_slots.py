@@ -61,6 +61,9 @@ def _align_chunk(adapter: BaseAdapter, audio_path: Path, chars: list[str], sr: i
         "text": "".join(chars), "language": "zh", "sr": sr,
         "alignment_json": str(json_path), "out_dir": str(work),
     }
+    # 例外：python 对齐后端允许「只返回 {"chars": [...]}」而不写 JSON 文件，
+    # 因此这里只对 command 后端强制落盘；python 路径由下面 json_path.exists()
+    # 的分支和末尾的 QupaiError 兜底，不会静默放行。
     params = {"expected_outputs": ["alignment_json"]} if isinstance(adapter, CommandAdapter) else {}
     result = adapter.run(inputs, params)
     if "chars" in result and isinstance(result["chars"], list):
@@ -85,6 +88,8 @@ def _f0_chunk(adapter: BaseAdapter, audio_path: Path, sr: int, hop_s: float,
     npz_path.parent.mkdir(parents=True, exist_ok=True)
     inputs = {"audio": str(audio_path), "sr": sr, "hop_s": hop_s, "f0_npz": str(npz_path),
               "out_dir": str(work)}
+    # 同 _align_chunk：python 后端可直接返回 {"f0_hz": ..., "confidence": ...}，
+    # 不强制写 npz；command 后端必须写出，由 expected_outputs 检查。
     params = {"expected_outputs": ["f0_npz"]} if isinstance(adapter, CommandAdapter) else {}
     result = adapter.run(inputs, params)
     if "f0_hz" in result:

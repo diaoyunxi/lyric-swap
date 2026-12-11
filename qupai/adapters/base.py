@@ -5,8 +5,10 @@
     run(inputs: dict, params: dict) -> dict
 
 inputs 里同时包含源文件与目标文件路径；params 里包含阶段参数与
-expected_outputs（需要回传的路径键）。适配器返回 dict，至少包含
-所有 expected_outputs 对应路径。
+expected_outputs（**必须落盘**的输出路径键）。command / python 后端
+都会在 run() 末尾调用 _check_outputs 校验这些文件真实存在；只有
+「允许内联返回数组」的 align/f0 python 后端不传这个键。
+适配器返回 dict，至少包含所有 expected_outputs 对应路径。
 
 SVC 额外契约（外部 f0 注入）：
 

@@ -25,7 +25,6 @@ from typing import Any
 
 import numpy as np
 
-from .adapters.command import CommandAdapter
 from .adapters.registry import build_adapter
 from .p7_mix import (apply_builtin_reverb, build_ab, merge_spans, mix_final,
                      replace_regions)
@@ -305,10 +304,15 @@ def run(ctx: Context) -> dict:
                 rv = build_adapter(ctx.cfg, "reverb", work)
                 t_in, t_out = work / "tmp_lyric_edit_vocals.wav", work / "tmp_lyric_edit_vocals_rv.wav"
                 save_audio(t_in, new_audio, sr)
-                rparams = {"expected_outputs": ["dst"]} if isinstance(rv, CommandAdapter) else {}
+                rparams = {"expected_outputs": ["dst"]}
                 rv.run({"src": str(t_in), "dst": str(t_out), "out_dir": str(work)}, rparams)
-                if t_out.exists():
-                    new_for_replace = pad_or_trim(load_audio(t_out, sr=sr, mono=True), len(new_audio))
+                if not t_out.exists():
+                    raise QupaiError(
+                        f"外部混响未生成 {t_out.name}（歌词编辑旁路）",
+                        hint="检查 backends.reverb 的 {dst} 占位与写文件逻辑；"
+                             "或删除该配置改用内置轻量混响（params.p7.reverb_wet）",
+                    )
+                new_for_replace = pad_or_trim(load_audio(t_out, sr=sr, mono=True), len(new_audio))
             elif wet > 0:
                 from .p7_mix import DEFAULT_REVERB_TAPS
 

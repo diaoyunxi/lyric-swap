@@ -51,11 +51,17 @@ def tokenize(text: str, overrides: dict[str, str] | None = None) -> list[dict[st
         # 支持 字(ni3) / 字[ni3] 形式的内联拼音纠正
         m = _INLINE_PINYIN.match(text[i:])
         if m:
-            tokens.append({"char": m.group(1), "pinyin": m.group(2)})
+            # 内联拼音是用户显式纠正，P3 必须用它覆盖槽位原拼音
+            tokens.append({"char": m.group(1), "pinyin": m.group(2),
+                           "pinyin_explicit": True})
             i += len(m.group(0))
             continue
         if _CJK.match(ch):
-            tokens.append({"char": ch, "pinyin": pinyin_of(ch, overrides)})
+            # pinyin_of 命中全局 overrides 也算「显式」；否则只是自动猜测，
+            # P3 不应拿它覆盖 slots.json 里人工修过的 pinyin。
+            explicit = bool(overrides and ch in overrides)
+            tokens.append({"char": ch, "pinyin": pinyin_of(ch, overrides),
+                           "pinyin_explicit": explicit})
             i += 1
             continue
         if _LATIN.match(ch):

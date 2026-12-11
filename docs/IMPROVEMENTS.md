@@ -307,3 +307,39 @@ P90 超阈值确实非 0 退出、P4 时间戳契约、`--skip` 五类拒绝场�
 `compileall` 通过。B1 特意用 mock 捕获 kwargs 而非间接看 cv——
 `align_chars_in_regions` 后续会把边界吸附到低能量点，会把非均匀分配部分抹平，
 用统计值判断「参数有没有接线」并不可靠。
+
+---
+
+## 第十二节：上游产物契约加固（C 组）
+
+代码评审的第三批。A 组修「自检能不能信」，B 组修「配置说了算不算」，
+C 组修「上游交回脏数据 / 没写产物时，框架会不会静默放行」。
+五项都是运行时契约，与接入什么模型无关，不含歌曲名、路径或写死时间。
+
+| # | 旧问题 | 修复 |
+| --- | --- | --- |
+| C1 | P1/P4/P6/P7/旁路 reverb 的 `expected_outputs` 都包在 `if isinstance(adapter, CommandAdapter)` 里，python 后端从不校验输出文件 | 必须落盘的输出对 command / python 一视同仁；`BaseAdapter._check_outputs` 两类都会跑。唯一例外是 align/f0 的 python 后端（允许内联返回数组），保留条件式并写明原因。`lyric_edit.py` 本来就是统一写法，作为对照 |
+| C2 | P7 与旁路各有一句 `if tmp_out.exists(): 加载`，外部混响没写出 `{dst}` 时静默跳过，产物照样标完成 | adapter 层先拦（C1），阶段层再兜底抛 `QupaiError`，给出「检查 `{dst}` / 或删 `backends.reverb` 用内置混响」的下一步 |
+| C3 | P4 直接 `float(c["end"])` / `c["char"]`，脏 chars 要么抛裸 `KeyError` 要么写进 manifest 到 P5 才难懂地失败；P4/P5/P6 直接 `grouped[lid]`，句 id 越界抛裸 `KeyError` | 写盘前复用 A 组 `validate_tts_char_timestamps`（数量/单调/区间合法），不合法记 `tts_char_ts_rejected` 并回退重新对齐，回退结果再硬校验；错误信息带 `source`。新增 `require_changed_lines()` 给三阶段统一的可读报错 |
+| C4 | `apply_new_lyrics` 只比 `orig_chars == new_chars`：只改读音的新词不进 `changed_lines.json`（新读音静默失效）；同字位置的自动拼音覆盖人工标注 | `tokenize` 标记 `pinyin_explicit`（内联 / overrides 命中），判定改为比较 `(char, pinyin)`；只有显式拼音或换字才更新 pinyin。删掉 `f0_suspect` 自赋值死代码 |
+| C5 | P6 `curve[a:b]` 曲末被静默截断，空切片 `continue` 丢掉整个改词分片；静音分片无声无息跳过 | 按分片算 `expect` 帧、缺帧补 0 + 写 `f0_curve_padded`；起点超出整曲帧数直接报配置错误；静音分片计数 + 写 `svc_silent_chunk`。明细落 `state.json` 的 `f0_curve_contract` |
+
+**真歌复跑（239.36s / 263 槽位 / 改 2 句各 8 字，commit 89cc32d 之后）**
+
+- `all --force` **exit=0**；A 组指标不变：`onset_p90_ms=24.037`、`max_cut_shift_ms=4.989`；
+  P4 未触发 `tts_char_ts_rejected`（真 TTS 返回的时间戳合法）。
+- P6 落盘 `f0_curve_contract`：`total_frames=23936`、`expected_frames=1010`、
+  `from_curve_frames=1010`、`padded_frames=0`、`skipped_silent_chunks=0`、`chunks=2`。
+- C1/C2 对照实验：派生配置加一个 python reverb 后端。
+  **不写 dst** → exit=3、`reverb 适配器退出码为 0，但没有生成预期产物 dst=...`
+  （旧实现会静默跳过并 exit=0）；**正常写 dst** → exit=0，未被契约误伤。
+- C4 真歌验证：派生配置把第 16 句改成同字 + 内联拼音 `问(xin1)`，
+  `p3 --force` → `changed_lines=[16]`、`slots_new` 首字 `pinyin=xin1`，
+  其余同字位置保留原 pinyin。
+- 恢复原配置 `all --force` 后 `all --skip` 七阶段全复用；`doctor` 原配置
+  `demo_only / auto_guess`，精确注入配置 blocking 仍正确去掉 `align`。
+
+**自检**：`pytest -q` **153 passed**（新增 `tests/test_group_c.py` 19 项），
+`compileall` 通过。C2 特意用 stub 绕过 adapter 层检查，单独验证阶段层兜底；
+C5 用「槽位尾超出音频长度」和「静音分片」两种构造验证补帧与计数，
+不是只看正常路径的零值。

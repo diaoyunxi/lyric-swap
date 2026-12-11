@@ -14,7 +14,8 @@ from .utils.align import (dtw_lock_line, measure_onset_offsets,
 from .utils.audio import (find_low_energy_point, load_audio, pad_or_trim,
                           save_audio, time_stretch)
 from .utils.log import QupaiError, stage_timer
-from .utils.schema import append_review, group_by_line, read_json, write_json
+from .utils.schema import (append_review, group_by_line, read_json,
+                           require_changed_lines, write_json)
 
 STAGE = "p5"
 CUT_MAX_SHIFT_MS = 5.0
@@ -115,6 +116,7 @@ def run(ctx: Context) -> dict:
         changed = [int(x) for x in read_json(work / "changed_lines.json")]
         manifest = read_json(work / "tts_manifest.json")
         grouped = group_by_line(slots_new)
+        require_changed_lines(grouped, changed, "P5")
         vocals = load_audio(work / "vocals.wav", sr=sr, mono=True)
         aligned = np.zeros(len(vocals), dtype=np.float32)
         boundaries: list[dict] = []
@@ -127,7 +129,8 @@ def run(ctx: Context) -> dict:
             tts = load_audio(entry["wav"], sr=sr, mono=True)
             line_slots = grouped[lid]
             # 确定性交叉校验：P4 交回的实测字级时间戳必须能一一对应槽位
-            validate_tts_char_timestamps(entry.get("chars", []), len(line_slots), lid)
+            validate_tts_char_timestamps(entry.get("chars", []), len(line_slots), lid,
+                                         source="P4 tts_manifest.json")
             buf, ratios = process_line(
                 tts, entry["chars"], line_slots, sr,
                 crossfade_ms=float(ctx.param("p5.crossfade_ms", 7.0)),

@@ -5,7 +5,6 @@ from pathlib import Path
 
 import numpy as np
 
-from .adapters.command import CommandAdapter
 from .adapters.registry import build_adapter
 from .runtime import Context
 from .utils.audio import (db, integrated_loudness, load_audio, normalize_lufs,
@@ -180,10 +179,18 @@ def run(ctx: Context) -> dict:
             tmp_out = work / "tmp_vocals_new_rv.wav"
             save_audio(tmp_in, vocals_new, sr)
             inputs = {"src": str(tmp_in), "dst": str(tmp_out), "out_dir": str(work)}
-            params = {"expected_outputs": ["dst"]} if isinstance(rv, CommandAdapter) else {}
+            params = {"expected_outputs": ["dst"]}
             rv.run(inputs, params)
-            if tmp_out.exists():
-                vocals_new = pad_or_trim(load_audio(tmp_out, sr=sr, mono=True), len(vocals))
+            # 旧实现「文件不存在就静默跳过」：配了 reverb 后端却没生效，产物照样标完成。
+            # 契约检查已在 adapter.run 里拦过一次（command/python 都生效），
+            # 这里再兜底一次，给 P7 语境明确的下一步提示。
+            if not tmp_out.exists():
+                raise QupaiError(
+                    f"外部混响未生成 {tmp_out.name}",
+                    hint="检查 backends.reverb 的 {dst} 占位与写文件逻辑；"
+                         "或删除 backends.reverb 配置改用内置轻量混响（params.p7.reverb_wet）",
+                )
+            vocals_new = pad_or_trim(load_audio(tmp_out, sr=sr, mono=True), len(vocals))
         elif wet > 0:
             taps = ctx.param("p7.reverb_taps", DEFAULT_REVERB_TAPS)
             vocals_new = apply_builtin_reverb(vocals_new, sr, wet, taps=taps)

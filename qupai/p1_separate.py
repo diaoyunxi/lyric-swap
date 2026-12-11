@@ -5,7 +5,6 @@ from pathlib import Path
 
 import numpy as np
 
-from .adapters.command import CommandAdapter
 from .adapters.registry import build_adapter
 from .runtime import Context
 from .utils.audio import check_no_clipping, load_audio, pad_or_trim, peak, save_audio
@@ -33,7 +32,9 @@ def run(ctx: Context) -> dict:
             "vocals": str(voc_p),
             "model_dir": ctx.cfg.get("input.model_dir") or "",
         }
-        params = {"expected_outputs": ["instrumental", "vocals"]} if isinstance(adapter, CommandAdapter) else {}
+        # 输出必须落盘（没有「内联返回数组」这种形式）：command / python / builtin
+        # 一视同仁地校验，builtin 由下面紧跟着的 exists() 兜底。
+        params = {"expected_outputs": ["instrumental", "vocals"]}
         ctx.logger.info("调用分离后端 %s", adapter.describe())
         adapter.run(inputs, params)
 
@@ -63,7 +64,7 @@ def run(ctx: Context) -> dict:
             dr = build_adapter(ctx.cfg, "dereverb", work)
             din = {"src": str(voc_p), "dst": str(dry_p), "model_dir": ctx.cfg.get("input.model_dir") or "",
                    "out_dir": str(work)}
-            dparams = {"expected_outputs": ["dst"]} if isinstance(dr, CommandAdapter) else {}
+            dparams = {"expected_outputs": ["dst"]}
             ctx.logger.info("调用去混响后端 %s", dr.describe())
             dr.run(din, dparams)
             if not dry_p.exists():

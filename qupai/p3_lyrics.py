@@ -46,9 +46,17 @@ def apply_new_lyrics(slots: list[dict], new_text: str,
         lid = int(nl["line"])
         line_slots = grouped[lid]
         assert_slot_count(lid, len(line_slots), len(nl["tokens"]), nl["text"])
-        orig_chars = [s["char"] for s in line_slots]
-        new_chars = [t["char"] for t in nl["tokens"]]
-        if orig_chars == new_chars:
+        # 「改词」不只是换字：内联拼音 / 多音字覆盖改的是读音，也必须算 changed，
+        # 否则该句不进 changed_lines.json，下游完全不重合成，用户的新读音静默失效。
+        # 同时：自动生成的拼音不能覆盖 slots.json 里人工修过的 pinyin。
+        def target_pair(s: dict, t: dict) -> tuple[str, str]:
+            explicit = bool(t.get("pinyin_explicit")) or t["char"] != s["char"]
+            py = (t["pinyin"] or s.get("pinyin", "")) if explicit else s.get("pinyin", "")
+            return t["char"], py
+
+        orig_pairs = [(s["char"], s.get("pinyin", "")) for s in line_slots]
+        new_pairs = [target_pair(s, t) for s, t in zip(line_slots, nl["tokens"])]
+        if orig_pairs == new_pairs:
             continue
         changed.append(lid)
 
@@ -70,8 +78,11 @@ def apply_new_lyrics(slots: list[dict], new_text: str,
         target = by_line[lid]
         line_median = median_f0(target)
         for slot, tok in zip(target, nl["tokens"]):
+            explicit = bool(tok.get("pinyin_explicit")) or tok["char"] != slot["char"]
             slot["char"] = tok["char"]
-            slot["pinyin"] = tok["pinyin"] or slot.get("pinyin", "")
+            # 只有显式拼音 / 换字才更新 pinyin；自动猜测保留槽位原值（可能是人工标注）
+            if explicit:
+                slot["pinyin"] = tok["pinyin"] or slot.get("pinyin", "")
             dur = float(slot["end"]) - float(slot["start"])
             slot_median = median_f0([slot])
             if (line_median > 0 and slot_median > 0
@@ -85,7 +96,6 @@ def apply_new_lyrics(slots: list[dict], new_text: str,
                     "message": f"高音长音且为闭口音/入声（{slot['pinyin'] or '未知拼音'}），咬字可能发紧",
                     "suggestion": "试听该字；必要时换同义开口音，或接受音色变化",
                 })
-                slot["f0_suspect"] = bool(slot.get("f0_suspect", False))
 
     return {"slots_new": new_slots, "changed_lines": changed, "warnings": warnings}
 
