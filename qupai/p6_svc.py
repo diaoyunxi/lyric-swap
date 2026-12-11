@@ -67,6 +67,8 @@ def run(ctx: Context) -> dict:
         return {"skipped": True}
 
     with stage_timer(ctx.logger, "p6_svc") as info:
+        from .utils.schema import write_json
+
         adapter = build_adapter(ctx.cfg, "svc", work)
         if not adapter.supports_external_f0():
             raise QupaiError(
@@ -201,9 +203,9 @@ def run(ctx: Context) -> dict:
         # 声学变化体检：supports_external_f0 只证明「f0 曲线送到了」，
         # 不证明后端真的做了音色/歌唱转换。若输出与输入逐样本相同，如实写盘告警，
         # 不把「复制」伪装成 SVC 成功；可配为硬失败。
+        eff: dict | None = None
         if bool(ctx.param("p6.check_acoustic_change", True)):
             from .utils.quality import check_svc_acoustic_change
-            from .utils.schema import write_json
 
             eff = check_svc_acoustic_change(aligned, vocals_new, spans, sr)
             write_json(work / "svc_effect_check.json", eff)
@@ -218,6 +220,41 @@ def run(ctx: Context) -> dict:
                              "只想跑通链路可保留默认告警（不改 params.p6.require_acoustic_change）",
                         code=4,
                     )
+
+        # f0 使用审计：把「支持外部 f0」这句话拆成四层可观测证据，逐层减弱。
+        # 前两层框架能验证，第三层只能看波形差异，第四层（后端是否真读了曲线、
+        # 输出旋律是否等于原曲 f0）框架无权验证——如实写 False，不伪造成功。
+        # 这是「改词段仍是念白」的可观测边界：doctor / 复用校验都读它。
+        write_json(work / "f0_usage_check.json", {
+            "stage": "p6",
+            "backend": str(ctx.cfg.get("backends.svc.backend", "") or ""),
+            "declared_supports_external_f0": True,
+            "curve_delivered": True,
+            "curve_frames": f0_expected_frames,
+            "curve_padded_frames": f0_padded_frames,
+            "output_changed": (bool(eff["changed"]) if eff is not None else None),
+            "output_change_source": "svc_effect_check.json" if eff is not None else None,
+            "pitch_verified_by_framework": False,
+            "verifiable": [
+                "后端声明 supports_external_f0 且具备注入通道",
+                "f0 曲线已按分片逐帧送达（帧数、缺帧补齐见 f0_curve_contract）",
+                "P6 输出相对输入是否发生声学变化（仅排除逐样本复制）",
+            ],
+            "not_verifiable": [
+                "后端推理是否真的读取了注入的 f0 曲线（可能忽略参数自行预测）",
+                "输出旋律是否等于原曲 f0 曲线（需要音高提取后的逐帧比对，且受音色干扰）",
+                "音色是否换成参考音色、改词段是否从念白变成歌唱（需要人耳/专门模型）",
+            ],
+            "how_to_verify": [
+                "跑 `qupai --config <cfg> doctor` 看 svc_passthrough 与 f0_usage_check",
+                "人工试听 work/ab_compare.wav 的改词区间：念白/没旋律/音色没变都说明第 4 层没成立",
+                "在 SVC 后端内部自检：确认读取了 set_f0_curve / {f0} 文件，且 auto_f0=False、key_shift=0",
+                "必要时对 vocals_new.wav 重提 f0，与 slots.json 的 f0_hz 逐帧比对（仅是辅证，不是证明）",
+            ],
+            "note": "四层证据逐层减弱：声明≠送达≠输出变化≠按注入 f0 生成了歌唱。"
+                    "框架只验证前三层并对第四层明确标注「无法验证」；"
+                    "把这四层混为一谈，就是「P6 跑通了但成品仍是念白」的根因。",
+        })
 
         save_audio(out_p, vocals_new, sr)
         info.update({"chunks": processed, "mix_ratio": mix_ratio,

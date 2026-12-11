@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .config import Config
 from .runtime import Context
+from .utils.fingerprint import config_fingerprint, stage_fingerprint
 from .utils.log import QupaiError, get_logger, log_event, set_event_log_dir
 from .utils.reuse import validate_stage_artifacts
 from .utils.schema import read_json, write_json
@@ -89,6 +90,10 @@ def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
     work.mkdir(parents=True, exist_ok=True)
     set_event_log_dir(work)
     state = _load_state(work)
+    # 顶层 + 逐阶段配置指纹：只跑单阶段时 work 里其它产物仍是旧配置的，
+    # 单看顶层会误报「一致」，doctor 需要逐阶段比对才能如实回答。
+    cfp = config_fingerprint(cfg)
+    state["config_fingerprint"] = cfp
     if all_stages:
         names = [n for n, _ in STAGES]
         if insert_tui:
@@ -100,10 +105,22 @@ def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
     results = {}
     for name in names:
         t0 = time.perf_counter()
+        # 输入指纹在「本次运行」前算：读的是当前配置与当前上游产物。
+        # 写进 state 后，下次 --skip 就能判断「用户是不是换了歌词/参考音色/参数」。
+        fp = stage_fingerprint(name, cfg, work)
         effective_skip = bool(skip and not force)
         reuse_problems: list[str] = []
         if effective_skip:
             reuse_problems = validate_stage_artifacts(name, work, cfg)
+            recorded = (state.get("stages", {}).get(name) or {}).get("inputs_fingerprint")
+            # 向后兼容：旧 state 没有指纹时只放行一次，并在这次运行时补齐；
+            # 不因为升级就强制用户全量重跑已有 work。
+            if recorded and recorded != fp:
+                reuse_problems.append(
+                    f"{name}: 输入/配置指纹与上次运行不一致（新歌词、参考音色、上游产物或阶段参数变了），"
+                    "旧产物不能冒充当前配置的结果")
+                log_event(name, "warn", event="reuse_fingerprint_mismatch",
+                          recorded=str(recorded)[:12], current=fp[:12])
             if reuse_problems:
                 get_logger(name).warning("--skip 复用校验未通过，改为重跑该阶段：%s", "; ".join(reuse_problems[:3]))
                 log_event(name, "warn", event="reuse_rejected", problems=reuse_problems[:5])
@@ -116,6 +133,8 @@ def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
                 "status": "failed", "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "error": str(exc), "hint": exc.hint or "",
                 "elapsed_s": round(time.perf_counter() - t0, 3),
+                "inputs_fingerprint": fp,
+                "config_fingerprint": cfp,
             }
             write_json(work / "state.json", state)
             log_event(name, "error", event="stage_failed", error=str(exc), hint=exc.hint or "")
@@ -127,6 +146,8 @@ def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
             "status": "done", "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "elapsed_s": round(time.perf_counter() - t0, 3), "result": res,
             "reuse_validated": bool(skip and not reuse_problems),
+            "inputs_fingerprint": fp,
+            "config_fingerprint": cfp,
         }
         write_json(work / "state.json", state)
         log_event(name, "done", event="stage_done", skipped=bool(res.get("skipped")),

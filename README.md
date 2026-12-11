@@ -658,7 +658,11 @@ python -m pytest -q
 15. C 组（`tests/test_group_c.py`）：python 后端没写产物在 adapter 层被拦、
     五个阶段不再把 `expected_outputs` 只给 command、P7 与旁路外部混响静默失败→报错、
     正常 reverb 后端不被误伤、脏字级时间戳被P4拒收并回退、`changed_lines` 越界是可读错误、
-    只改拼音算改词且人工 pinyin 保住、f0 曲线缺帧补齐/越界报错/静音分片计数。
+    只改拼音算改词且人工 pinyin 保住、f0 曲线缺帧补齐/越界报错/静音分片计数；
+16. D 组（`tests/test_group_d.py`）：改新词/参数后 `--skip` 拒绝复用并自动重跑、
+    无关配置与无关上游不触发重跑、旧 state 无指纹向后兼容、逐阶段配置指纹能识别
+    `partial_mismatch`、SVC 复制冒充时 P6 复用被拒、`f0_usage_check.json` 四层证据齐全、
+    `doctor` 打印念白排查链与验证边界。
 
 ## 本次加固（相对初版）
 
@@ -830,6 +834,121 @@ P6 旧实现 `curve[a:b]` 在曲末被 numpy 静默截断（SVC 收到比音频�
 `state.json` 的 `f0_curve_contract`：`expected_frames / from_curve_frames /
 padded_frames / skipped_silent_chunks`。`supports_external_f0` 只证明曲线送到了，
 这一条补上「长度对得上、分片没被丢」。
+
+## 复用一致性与 SVC 有效性边界（D 组）
+
+A 组修「自检能不能信」，B 组修「配置说了算不算」，C 组修「上游脏数据会不会静默放行」，
+D 组修**「换了歌词/参数却 `--skip` 复用旧产物」**以及**「P6 跑通了但成品仍是念白」**
+这两件最容易让人误判成功的事。零权重回归测试在 `tests/test_group_d.py`。
+
+**① 阶段输入指纹**
+`--skip` 原先只校验「本阶段产物自身合法 + 时间轴来源与配置一致」（A/B 组），
+完全不看**输入变了没有**：改了 `input.new_lyrics`、换了参考音色、调了 `params.p6.mix_ratio`，
+`all --skip` 照样七阶段全复用，用户以为新配置生效了，其实是拿旧结果冒充。
+现在 `qupai/utils/fingerprint.py` 为每个阶段声明白名单依赖：
+配置子集 + 外部输入文件内容 + 上游产物文件内容，按内容算 SHA256（`stage_fingerprint`）。
+写进 `state.json` 的 `inputs_fingerprint`；`--skip` 时比对，不一致就拒绝复用、自动重跑该阶段，
+并在 `log.jsonl` 记 `reuse_fingerprint_mismatch`。白名单按阶段声明，
+改 `log_level` 不会触发全链路重跑，改 `tts_dry.wav` 也不会让 P7 无谓重跑。
+
+**② 逐阶段配置指纹**
+`state.json` 顶层与每个阶段都记 `config_fingerprint`。只跑过单阶段（例如用另一套配置
+重跑 `p3`）时顶层会误报「一致」，所以 `doctor` **逐阶段**比对：
+`match` / `partial_mismatch`（列出配置不一致的阶段）/ `mismatch` / `not_recorded`。
+旧 `state.json` 没有指纹时只放行一次并补齐，升级不强制全量重跑。
+
+**③ 复用不再掩盖「念白冒充歌唱」**
+真歌上 `svc_effect_check.json` 已判定 `passthrough=true`（后端只是复制输入），
+但 `--skip` 此前只看 `vocals_new.wav` 存在且 WAV 合法，`doctor` 报了、复用路径却毫无感觉。
+现在 P6 复用前读 `svc_effect_check.json`，`passthrough` 时拒绝复用并给出
+「重跑 P6 / 换真正支持外部 f0 的歌声转换模型」的提示；
+`f0_usage_check.json` 结构不完整也拒绝复用。换真模型（`passthrough=false`）后不受影响。
+
+**④ f0 使用审计：四层证据，逐层减弱**
+`supports_external_f0` 只回答「后端声明了且注入通道存在」，不等于「后端用上了」。
+P6 现在写 `work/f0_usage_check.json`，把这件事拆成四层：
+
+| 层 | 内容 | 框架能否验证 |
+| --- | --- | --- |
+| 1 | `declared_supports_external_f0`：声明 + `{f0}` 占位 / `set_f0_curve` | ✅ 能 |
+| 2 | `curve_delivered`：曲线按分片逐帧送达，帧数、缺帧补齐见 `f0_curve_contract` | ✅ 能 |
+| 3 | `output_changed`：输出相对输入是否发生声学变化（只排除逐样本复制） | ✅ 能（弱证据） |
+| 4 | 后端是否真读了曲线 / 输出旋律是否等于原曲 f0 / 音色是否换成参考 / 是否从念白变歌唱 | ❌ **明确标 `pitch_verified_by_framework: false`** |
+
+第 4 层框架无权验证，文件里逐条列出 `not_verifiable` 与 `how_to_verify`（人工试听
+`ab_compare.wav`、后端自检 `auto_f0=False`/`key_shift=0`、必要时重提 f0 逐帧比对）。
+**把四层混为一谈，就是「P6 跑通了但成品仍是念白」的根因。**
+
+**⑤ `doctor` 把排查链串起来**
+当 `svc_passthrough` 或第 4 层标为不可验证时，报告直接打印四阶段链路：
+P4 念白 → P5 锁时仍念白 → P6 唯一产生歌唱性 → P7 只搬运结果；
+并给出「产物指纹」状态与可执行下一步。详见下一节。
+
+## SVC 的逻辑与「念白」问题
+
+### 为什么整条流水线里只有 P6 能产生歌唱
+
+| 阶段 | 产物 | 有没有旋律 |
+| --- | --- | --- |
+| P4 | `tts_dry.wav` | ❌ 逐句 TTS 按新词发音的**念白**。本阶段严禁传任何音高/旋律参数 |
+| P5 | `aligned_dry.wav` | ❌ 切字、伸缩、DTW 锁时，只是把念白**卡准到原曲时间轴**，仍无音高 |
+| P6 | `vocals_new.wav` | ✅ 注入原曲 f0 + 歌声转换，唯一把念白变成歌唱的阶段 |
+| P7 | `final.wav` | ❌ 局部替换 + 混音，只搬运 P6 结果；伴奏归一化不改变人声内容 |
+
+**核心不变量**：音高只在 P6 通过外部 f0 曲线注入。P4 设 pitch 会让 TTS 的语气曲线
+覆盖原旋律；P5 只是时间轴对齐；P7 不产生歌唱性。所以「改词段听起来还是念白」
+**几乎一定是 P6 没真正生效**，与 P3/P4/P5/P7 的参数无关，调 `mix_ratio`、伸缩比、
+句边界淡化都救不回来。
+
+### P6 具体做了什么
+
+1. **建整曲 f0 曲线**：`build_curve_from_slots(slots_new, total_frames, hop_s=0.01)`
+   按绝对秒把每个槽位的 `f0_hz` / `vuv` 拼成 100fps 曲线，静音处为 0。
+   曲线来自 P2 对 `vocals_dry.wav` 的提取结果（原唱的旋律），不是 TTS 生成的。
+2. **圈改词区间**：从 `changed_lines.json` 取句 id，按 `slots_new.json` 的首尾时间得到
+   spans，合并相邻段，再按 `params.p6.chunk_s` 切成分片（切点吸附低能量点）。
+3. **逐分片注入**：对每个分片按 `f0_curve_contract` 取**等帧数**的曲线片段
+   （缺帧补 0 并告警，不再静默截断），调用 `adapter.set_f0_curve(f0_vals, hop_s)`：
+   - `command` 后端 → 落盘 `work/f0/f0_curve.json|npy`，路径填进命令模板的 `{f0}`；
+   - `python` 后端 → 调用模块级 `set_f0_curve(values, hop_s=0.01)`。
+4. **推理时强制**：`params` 传 `auto_f0=False`、`key_shift=0`、
+   `feature_retrieval_mix=<mix_ratio>` —— 关闭自动 f0 预测与自动变调，
+   否则 TTS 的语气 f0 会覆盖原旋律。`supports_external_f0` 必须为 `true`。
+5. **拼回与体检**：分片交叉淡化拼回全长 `vocals_new.wav`；
+   `svc_effect_check.json` 检查「输出是否逐样本相同」，
+   `f0_usage_check.json` 记录四层证据；可配 `require_acoustic_change=true` 硬失败。
+
+### 「念白」的三种成因（按出现频率）
+
+1. **后端只是复制输入**（最常见，真歌自检就是这个）：
+   `svc_effect_check.json` 报 `passthrough=true`，`doctor` 把它列进 `blocking` 的
+   `svc_passthrough`。此时四层里第 3 层就断了，改词段必然是念白。
+   → 换支持显式外部 f0 条件的歌声转换模型；只想跑通链路可保留默认告警，
+   但**不能当成品**（`--skip` 现在也会拒绝复用这份伪产物）。
+2. **曲线送到了，后端没读**：`declared=true`、`curve_delivered=true`、
+   `output_changed=true`，但后端自行预测 f0 或仍按源音频的韵律走。
+   框架**无法自动验证**这一层（第 4 层），只能靠 `how_to_verify`：
+   后端内部自检是否读了 `set_f0_curve` / `{f0}` 文件，人工试听 `ab_compare.wav`，
+   必要时对 `vocals_new.wav` 重提 f0 与 `slots.json` 逐帧比对（辅证，不是证明）。
+   还要确认后端真的把 `auto_f0=False`、`key_shift=0` 接进推理入口，而不只是收下参数。
+3. **输入本身太差**：`vocals_dry.wav` 带伴奏残留/混响 → 原曲 f0 提错（倍频、断帧），
+   注入的曲线本身就是错的。看 `review.json` 的 `f0_suspect` 与
+   `separation_quality.json`；先接真实分离 + dereverb + RMVPE 类 f0 模型。
+   这一层即使 SVC 完美也唱不准。
+
+另外两个容易误判的点：
+- **说话音色 ≠ 歌唱音色**：参考音频即使很像，零样本 TTS 唱起来也会偏念白，
+  这是模型能力问题，不是参数能完全解决的（P4 会告警但不阻断）。
+- **`mix_ratio` 不产生歌唱性**：它只控制特征检索混合比（越大越像参考音色、咬字越糊），
+  调它不会把念白变歌唱。
+
+### 验证边界（必须说清）
+
+框架能验证：声明、曲线送达与逐帧长度、输出是否发生声学变化、是否逐样本复制。
+框架**不能**验证：后端是否真的按注入的 f0 生成了旋律、音色是否换成参考、
+改词段是否像在唱歌。`quality_report.json` 的 `verdict` 对无权重兜底/复制冒充一律给
+`demo_only`，并明确写「产物只能用于验证链路，不能当成品」。任何「P6 exit=0」
+都不等于「成品是唱出来的」。
 
 ## 通用质量保障（不针对任何具体歌曲）
 

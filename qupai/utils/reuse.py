@@ -23,7 +23,7 @@ ARTIFACTS: dict[str, tuple[str, ...]] = {
     "tui": ("tui_offsets.json", "aligned_dry.wav"),
     "lyric-edit": ("lyric_edit_raw.wav", "vocals_new.wav", "final.wav",
                    "ab_compare.wav", "lyric_edit_manifest.json"),
-    "p6": ("vocals_new.wav",),
+    "p6": ("vocals_new.wav", "svc_effect_check.json", "f0_usage_check.json"),
     "p7": ("final.wav", "ab_compare.wav"),
 }
 
@@ -38,6 +38,8 @@ REQUIRED: dict[str, tuple[str, ...]] = {
     "p5": ("aligned_dry.wav", "aligned_dry.p5.wav", "aligned_manifest.json", "align_boundaries.json"),
     "tui": ("tui_offsets.json", "aligned_dry.wav"),
     "lyric-edit": ("final.wav", "lyric_edit_manifest.json"),
+    # 审计 json 只做「存在就校验」，不进 REQUIRED：旧 work 没有它们时
+    # 仍允许 --skip 复用，升级不该强制用户全量重跑。
     "p6": ("vocals_new.wav",),
     "p7": ("final.wav", "ab_compare.wav"),
 }
@@ -148,6 +150,18 @@ def _check_json(work: Path, name: str, p: Path, problems: list[str],
             problems.append(
                 "align_boundaries.json 是旧格式（缺实测 onset_error_ms / realized_start）；"
                 "应重跑 P5 生成可审计边界")
+    if name == "svc_effect_check.json":
+        # P6 声学体检已判定「后端只是复制输入」时，不能因为 --skip 就一路复用
+        # 这份「念白冒充歌唱」的产物。doctor 会报，但复用路径此前完全无感。
+        if isinstance(data, dict) and data.get("passthrough"):
+            problems.append(
+                "svc_effect_check.json 显示 SVC 后端只是复制输入（改词段仍是念白）；"
+                "--skip 不能复用这份伪成品，应重跑 P6 并换真正支持外部 f0 的歌声转换模型"
+                "（`qupai --config <cfg> p6 --force`）")
+    if name == "f0_usage_check.json":
+        if not isinstance(data, dict) or "pitch_verified_by_framework" not in data:
+            problems.append(
+                "f0_usage_check.json 是旧格式/结构不完整；应重跑 P6 生成 f0 使用审计")
     if name == "tui_offsets.json":
         try:
             from ..tui_model import parse_offsets, rows_from_slots

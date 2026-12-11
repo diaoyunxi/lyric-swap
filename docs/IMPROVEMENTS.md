@@ -343,3 +343,52 @@ C 组修「上游交回脏数据 / 没写产物时，框架会不会静默放行
 `compileall` 通过。C2 特意用 stub 绕过 adapter 层检查，单独验证阶段层兜底；
 C5 用「槽位尾超出音频长度」和「静音分片」两种构造验证补帧与计数，
 不是只看正常路径的零值。
+
+---
+
+## 第十三节：复用一致性与 SVC 有效性边界（D 组）
+
+第四批。A 组「自检能不能信」、B 组「配置说了算不算」、C 组「上游脏数据会不会静默放行」，
+D 组修两件最容易让人误判成功的事：**换了歌词/参数却 `--skip` 复用旧产物**，
+以及 **P6 跑通了但改词段仍是念白**。全部是运行时契约与可观测边界，不含歌曲特例。
+
+| # | 旧问题 | 修复 |
+| --- | --- | --- |
+| D1 | `--skip` 只校验本阶段产物自身 + 时间轴来源，不看输入变没变：改 `input.new_lyrics` / 参考音色 / `mix_ratio` 后 `all --skip` 七阶段全复用，新配置静默失效 | 新增 `utils/fingerprint.py`，按阶段声明白名单依赖（配置子集 + 外部输入文件 + 上游产物），按内容 SHA256 写 `state.json` 的 `inputs_fingerprint`；`--skip` 比对，不一致拒绝复用并自动重跑，记 `reuse_fingerprint_mismatch` |
+| D2 | `state.json` 顶层单一配置指纹，只跑单阶段时会误报「与当前配置一致」 | 顶层 + 逐阶段都记 `config_fingerprint`；`doctor` 逐阶段比对，能识别 `partial_mismatch` 并列出不一致阶段。旧 state 无指纹只放行一次并补齐，升级不强制全量重跑 |
+| D3 | 真歌上 `svc_effect_check.json` 已判 `passthrough=true`（后端只是复制），但 `--skip` 只看 `vocals_new.wav` 存在且 WAV 合法，一路复用「念白冒充歌唱」的伪成品 | P6 复用前读 `svc_effect_check.json`，passthrough 拒绝复用并给可操作提示；`f0_usage_check.json` 结构不完整同样拒绝。真模型（passthrough=false）不受影响 |
+| D4 | `supports_external_f0` 只验「声明 + 注入通道」；`svc_effect_check` 只抓逐样本复制，抓不到「输出变了但没用注入 f0」 | P6 写 `f0_usage_check.json` 四层证据：声明 / 曲线逐帧送达 / 输出变化 / **第 4 层明确 `pitch_verified_by_framework: false`**，逐条列出 `not_verifiable` 与 `how_to_verify`。不伪造验证，也不硬失败误伤真模型 |
+| D5 | `doctor` 只列五类 backend 的已知失真，没把「改词段仍念白」的排查链串起来 | 报告新增 `singing_chain`（P4 念白 → P5 锁时仍念白 → P6 唯一产生歌唱性 → P7 只搬运）、`config_fingerprint` 状态；passthrough 时直接给结论与人工试听/后端自检步骤 |
+
+**真歌复跑（239.36s / 263 槽位 / 改 2 句各 8 字，commit 11cfb11 之后）**
+
+- `all --force` **exit=0**：`state.json` 顶层 `config_fingerprint` 与七个阶段
+  `inputs_fingerprint` / `config_fingerprint` 全部落盘；P6 写 `f0_usage_check.json`
+  （`declared=true`、`curve_delivered=true`、`curve_frames=1010`、
+  `output_changed=false`、`pitch_verified_by_framework=false`、`not_verifiable` 3 条）。
+- `all --skip`：P1~P5 / P7 正常复用；**P6 被拒复用并重跑**，日志
+  `svc_effect_check.json 显示 SVC 后端只是复制输入（改词段仍是念白）`。
+  这是 D3 的预期行为——假 SVC 后端不能靠 `--skip` 一直冒充成品。
+- 派生配置实验：把新歌词替换一个字后 `p3 --skip` → 警告
+  「输入/配置指纹与上次运行不一致…旧产物不能冒充当前配置的结果」并自动重跑，
+  `log.jsonl` 出现 `reuse_fingerprint_mismatch`；把 `params.p6.mix_ratio` 改成 0.3
+  后 `p6 --skip` 同样触发（累计 2 条 mismatch 事件）。
+- 恢复原配置 `all --force` 后 `doctor` → `产物指纹：与当前配置一致`，
+  并打印四阶段念白排查链、`结论：P6 输出与输入逐样本相同 → 后端只是复制，
+  改词段必然仍是念白`、`框架验证边界：f0 曲线已送达 ≠ 后端已使用`。
+- C 组及之前的指标不变：`onset_p90_ms=24.037`、`max_cut_shift_ms=4.989`、
+  `padded_frames=0`、`skipped_silent_chunks=0`、`chunks=2`。
+
+**自检**：`pytest -q` **169 passed**（新增 `tests/test_group_d.py` 16 项），
+`compileall` 通过。D1 特意验证「无关配置/无关上游不触发重跑」，
+避免修成「任何风吹草动都全链路重跑」；D2 特意验证 `partial_mismatch`，
+避免顶层单一指纹在混合产物上误报一致。
+
+**关于 SVC 与念白（README 有完整一节）**：P4 产念白、P5 只锁时不加音高、
+P7 只搬运结果，**唯一产生歌唱性的是 P6**。念白三种成因按频率是：
+① 后端只是复制输入（第 3 层就断，`svc_effect_check.passthrough=true`）；
+② 曲线送到了但后端没读（第 4 层，框架无法自动验证，须后端自检 + 人工试听）；
+③ `vocals_dry.wav` 不干净导致原曲 f0 本身就提错。
+`mix_ratio` 不产生歌唱性，说话音色也不等于歌唱音色。
+框架的验证边界写进 `quality_report.json` / `f0_usage_check.json`，
+`verdict` 对无权重兜底与复制冒充一律 `demo_only`，不把 exit=0 当成品验收。

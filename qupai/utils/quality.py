@@ -197,9 +197,41 @@ def build_quality_report(cfg, work: Path) -> dict[str, Any]:
             entry["note"] = "外部模型/命令，质量取决于接入实现；框架只校验契约，不臆造其 API"
         stages[kind] = entry
 
+    # 产物归属：state.json 里记录的配置指纹是不是当前配置。
+    # 改了 new_lyrics / mix_ratio 却继续 --skip 时，doctor 要能直接指出。
+    from .fingerprint import config_fingerprint
+    from .schema import read_json as _read_json
+
+    current_cfp = config_fingerprint(cfg)
+    fingerprint_status = "not_recorded"
+    stale_stages: list[str] = []
+    st_path = Path(work) / "state.json"
+    if st_path.exists():
+        try:
+            st = _read_json(st_path)
+            entries = (st.get("stages") or {}) if isinstance(st, dict) else {}
+            recorded = [v.get("config_fingerprint") for v in entries.values()
+                        if isinstance(v, dict) and v.get("config_fingerprint")]
+            if not recorded:
+                # 旧 state：只有顶层指纹，没有逐阶段记录
+                top = st.get("config_fingerprint") if isinstance(st, dict) else None
+                fingerprint_status = ("not_recorded" if not top else
+                                      "match" if top == current_cfp else "mismatch")
+            else:
+                stale_stages = sorted(
+                    name for name, v in entries.items()
+                    if isinstance(v, dict) and v.get("config_fingerprint")
+                    and v["config_fingerprint"] != current_cfp)
+                fingerprint_status = ("match" if not stale_stages else
+                                      "mismatch" if len(stale_stages) == len(entries)
+                                      else "partial_mismatch")
+        except QupaiError:
+            fingerprint_status = "unreadable"
+
     checks: dict[str, Any] = {}
     for name in ("separation_quality.json", "tts_content_check.json",
-                 "svc_effect_check.json", "vocal_regions.json", "char_durations.json"):
+                 "svc_effect_check.json", "f0_usage_check.json",
+                 "vocal_regions.json", "char_durations.json"):
         p = Path(work) / name
         if p.exists():
             try:
@@ -223,6 +255,23 @@ def build_quality_report(cfg, work: Path) -> dict[str, Any]:
         summary = ("当前配置含无权重兜底 / 假成功迹象，产物只能用于验证链路，不能当成品："
                    + ", ".join(dict.fromkeys(blocking)))
 
+    # 「改词段仍是念白」的排查链：四个阶段各自产出什么、为什么不产生歌唱性。
+    # P7 只搬运 P6 结果；唯一能把念白变歌唱的是 P6。
+    singing_chain = [
+        {"stage": "p4", "output": "tts_dry.wav",
+         "state": "逐句 TTS 干声：按新词发音的念白，没有旋律（本阶段禁止传音高）",
+         "check": "tts_content_check.json"},
+        {"stage": "p5", "output": "aligned_dry.wav",
+         "state": "切字/伸缩/DTW 锁时：仍是无音高念白，只是把字卡准到原曲时间轴",
+         "check": "align_boundaries.json"},
+        {"stage": "p6", "output": "vocals_new.wav",
+         "state": "外部 f0 注入 + 歌声转换：唯一把念白变成歌唱的阶段",
+         "check": "svc_effect_check.json / f0_usage_check.json"},
+        {"stage": "p7", "output": "final.wav",
+         "state": "局部替换 + 混音：只搬运 P6 结果，不产生歌唱性",
+         "check": "ab_compare.wav 人工试听"},
+    ]
+
     return {
         "verdict": verdict,
         "summary": summary,
@@ -232,6 +281,9 @@ def build_quality_report(cfg, work: Path) -> dict[str, Any]:
         "blocking": list(dict.fromkeys(blocking)),
         "stages": stages,
         "checks": checks,
+        "config_fingerprint": fingerprint_status,
+        "stale_config_stages": stale_stages,
+        "singing_chain": singing_chain,
         "recommendation": "逐格把 backends.<kind> 换成对应真实模型（见各 stage.fix）；"
                           "跨语言 / 整首全改 / 字数不等请改用 `qupai --config <cfg> lyric-edit` 旁路",
     }
@@ -248,9 +300,38 @@ def format_quality_report(rep: dict[str, Any]) -> str:
         if e.get("limitation"):
             lines.append(f"      已知失真：{e['limitation']}")
             lines.append(f"      建议：{e['fix']}")
+    fp = rep.get("config_fingerprint", "not_recorded")
+    fp_text = {"match": "与当前配置一致",
+               "mismatch": "与当前配置不一致（产物可能是旧配置跑的；用 --force 重跑）",
+               "partial_mismatch": "部分阶段由旧配置跑出（混合产物，不能当同一配置的成品）",
+               "not_recorded": "未记录（旧 state.json；本次运行后会自动补齐）",
+               "unreadable": "state.json 不可读"}.get(fp, fp)
+    lines.append("")
+    lines.append(f"  产物指纹：{fp_text}")
+    stale = rep.get("stale_config_stages") or []
+    if stale:
+        lines.append(f"    配置不一致的阶段：{', '.join(stale)}；"
+                     "建议 `qupai --config <cfg> all --force` 统一重跑")
     if rep["blocking"]:
         lines.append("")
         lines.append("  需替换：" + ", ".join(rep["blocking"]))
+
+    usage = rep.get("checks", {}).get("f0_usage_check.json", {})
+    svc_eff = rep.get("checks", {}).get("svc_effect_check.json", {})
+    show_chain = (isinstance(svc_eff, dict) and svc_eff.get("passthrough")) or \
+                 (isinstance(usage, dict) and usage.get("pitch_verified_by_framework") is False)
+    if show_chain:
+        lines.append("")
+        lines.append("  改词段念白排查链（哪一步才有旋律）：")
+        for step in rep.get("singing_chain", []):
+            lines.append(f"    {step['stage'].upper()} {step['output']}：{step['state']}")
+        if isinstance(svc_eff, dict) and svc_eff.get("passthrough"):
+            lines.append("    结论：P6 输出与输入逐样本相同 → 后端只是复制，改词段必然仍是念白")
+        if isinstance(usage, dict):
+            lines.append("    框架验证边界：f0 曲线已送达 ≠ 后端已使用；"
+                         "「按注入 f0 生成歌唱」无法自动验证，须试听 ab_compare.wav")
+            for line in usage.get("how_to_verify", [])[:2]:
+                lines.append(f"      - {line}")
     lines.append("")
     lines.append("  " + rep["recommendation"])
     return "\n".join(lines)
